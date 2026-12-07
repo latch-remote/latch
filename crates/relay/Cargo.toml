@@ -10,9 +10,9 @@ description = "Bounded two-lane TLS rendezvous with end-to-end authenticated Lat
 latch-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "=0.4.0"
-graviola = "=0.4.5"
+graviola = "=0.4.6"
 webpki-roots = "1"
 zeroize = "1"
 socket2 = { version = "0.6", features = ["all"] }
