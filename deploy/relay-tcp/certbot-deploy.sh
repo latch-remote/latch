@@ -2,7 +2,8 @@
 # Install only this relay's renewed identity. Certbot runs deploy hooks as root.
 set -euo pipefail
 umask 077
-lineage=/etc/letsencrypt/live/relay.latch.rune.foo
+host=relay.example.com # Set this to your relay's hostname.
+lineage=/etc/letsencrypt/live/$host
 [[ $(id -u) == 0 ]] || { echo 'Relay certificate deployment requires root.' >&2; exit 1; }
 [[ ${RENEWED_LINEAGE:-} == "$lineage" ]] || exit 0
 exec 9>/run/latch-relay-cert.lock
@@ -25,7 +26,7 @@ trap cleanup EXIT
 install -o root -g latch-relay -m 0640 "$lineage/fullchain.pem" "$stage/new-chain.pem"
 install -o root -g latch-relay -m 0640 "$lineage/privkey.pem" "$stage/new-key.pem"
 openssl x509 -in "$stage/new-chain.pem" -noout -checkend 86400 >/dev/null
-openssl x509 -in "$stage/new-chain.pem" -noout -checkhost relay.latch.rune.foo >/dev/null
+openssl x509 -in "$stage/new-chain.pem" -noout -checkhost "$host" >/dev/null
 openssl x509 -in "$stage/new-chain.pem" -pubkey -noout > "$stage/cert-public.pem"
 openssl pkey -in "$stage/new-key.pem" -passin pass: -pubout > "$stage/key-public.pem" 2>/dev/null
 cmp -s "$stage/cert-public.pem" "$stage/key-public.pem"

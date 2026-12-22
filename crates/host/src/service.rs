@@ -121,7 +121,7 @@ impl Service {
         #[cfg(test)]
         std::env::set_var("LATCH_NETENV_PROBE", "0");
         let cfg = HostConfig::load();
-        if cfg.relay.enabled {
+        if cfg.relay.active() {
             latch_stream::network::diagnosis(&cfg.relay.host);
         }
         Self {

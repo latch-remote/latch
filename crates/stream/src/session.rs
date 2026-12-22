@@ -39,9 +39,9 @@ use std::time::{Duration, Instant};
 #[path = "../../../tests/pairs/replay.rs"]
 mod pair_interop;
 
-/// Builds the configured production relay with standard certificate validation.
+/// Builds the configured relay with standard certificate validation. None without one.
 pub fn relay_config(settings: &control::RelaySettings) -> Option<latch_relay::ClientConfig> {
-    if !settings.enabled {
+    if !settings.active() {
         return None;
     }
     latch_relay::Endpoint::new(settings.host.clone(), settings.port)
@@ -5052,9 +5052,30 @@ mod tests {
         );
     }
 
+    fn test_relay() -> control::RelaySettings {
+        control::RelaySettings {
+            enabled: true,
+            host: "relay.example".into(),
+            port: 443,
+        }
+    }
+
+    #[test]
+    fn no_relay_is_built_without_a_named_one_or_for_the_retired_host() {
+        assert!(relay_config(&control::RelaySettings::default()).is_none());
+        for host in ["", "  ", "relay.latch.rune.foo", "Relay.Latch.Rune.Foo."] {
+            let settings = control::RelaySettings {
+                host: host.into(),
+                ..test_relay()
+            };
+            assert!(relay_config(&settings).is_none(), "{host:?}");
+        }
+        assert!(relay_config(&test_relay()).is_some());
+    }
+
     #[test]
     fn host_cooldown_defers_a_fresh_request_without_stranding_the_viewer() {
-        let config = relay_config(&control::RelaySettings::default()).unwrap();
+        let config = relay_config(&test_relay()).unwrap();
         let host = RelayRoute::new(7, latch_relay::Role::Host, Some(config.clone()));
         let viewer = RelayRoute::new(7, latch_relay::Role::Viewer, Some(config));
         host.state.lock().retry_at = Instant::now() + Duration::from_secs(2);
@@ -5088,7 +5109,7 @@ mod tests {
 
     #[test]
     fn relay_retry_has_monotonic_attempts_cooldown_and_a_circuit_breaker() {
-        let config = relay_config(&control::RelaySettings::default()).unwrap();
+        let config = relay_config(&test_relay()).unwrap();
         let route = RelayRoute::new(7, latch_relay::Role::Viewer, Some(config));
         for attempt in 1..=3 {
             route.state.lock().retry_at = Instant::now();

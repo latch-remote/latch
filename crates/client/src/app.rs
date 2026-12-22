@@ -244,7 +244,7 @@ impl ClientApp {
         #[cfg(test)]
         std::env::set_var("LATCH_NETENV_PROBE", "0");
         ui::apply(&cc.egui_ctx);
-        if cfg.stream.relay.enabled {
+        if cfg.stream.relay.active() {
             latch_stream::network::diagnosis(&cfg.stream.relay.host);
         }
         if let Some(rs) = &cc.wgpu_render_state {
@@ -1412,7 +1412,7 @@ impl ClientApp {
             ui::small_print(ui, summary);
         });
         self.tailscale_banner(ui, disc);
-        if self.cfg.stream.relay.enabled {
+        if self.cfg.stream.relay.active() {
             let diagnosis = latch_stream::network::diagnosis(&self.cfg.stream.relay.host);
             crate::network::show(ui, &latch_stream::network::status(&diagnosis, None, None));
         }
@@ -2152,8 +2152,8 @@ impl ClientApp {
             if ui::toggle_row(
                 ui,
                 &mut self.cfg.stream.relay.enabled,
-                "Recover automatically through the Latch relay",
-                Some("Used when usable video cannot get through UDP."),
+                "Recover automatically through your Latch relay",
+                Some("Needs a relay you run, set here and on the host. Used when usable video cannot get through UDP."),
             ) {
                 self.dirty = true;
             }

@@ -1158,15 +1158,15 @@ establish the provider's billed transfer.
 
 The relay observes public IP addresses, timing, traffic volume and
 rendezvous metadata. Only the endpoints hold the inner session keys.
-Viewer opt-out is **Settings → Stream relay → Recover automatically through
-the Latch relay**. Host policy is `[relay] enabled = false` in `host.toml`,
+The viewer turns it on in **Settings → Stream relay → Recover automatically
+through your Latch relay**. Host policy is `[relay]` in `host.toml`,
 applied when the background service starts.
 
 Graviola requires AES, PCLMULQDQ, BMI1, ADX, AVX and AVX2 on x86-64, or
 NEON, AES, PMULL and SHA2 on AArch64. Configuration and cryptographic entry
 points check these features before enabling relay support. Direct UDP and
-codec hardware requirements remain separate constraints. Default endpoint
-`relay.latch.rune.foo:443` is deployed on AWS Lightsail with public TLS.
+codec hardware requirements remain separate constraints. There is no
+default endpoint.
 Field and scale validation are distinct from protocol conformance.
 [Relay implementation](../crates/relay/README.md) ·
 [Deployment](../deploy/relay-tcp/README.md)
