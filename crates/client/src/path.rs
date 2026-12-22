@@ -371,7 +371,7 @@ mod tests {
 
         // A peer relay back in use is just the relay.
         let back = Path {
-            peer_relay: "54.116.93.176:443:vni:908".into(),
+            peer_relay: "203.0.113.7:443:vni:908".into(),
             ..p.clone()
         };
         assert_eq!(back.label(), "Via your relay · 162 ms");

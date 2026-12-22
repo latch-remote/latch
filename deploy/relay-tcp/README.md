@@ -1,14 +1,10 @@
 # TCP/TLS and HTTPS WebSocket relay
 
 This kit installs the `latch-relay` crate on a dedicated Linux machine with
-systemd. The public endpoint is `relay.latch.rune.foo:443` on the dedicated
-`latch-relay-seoul-1` Lightsail instance. Since 2026-11-15, this instance also
-carries the operator tailnet's kernel-mode Tailscale UDP peer relay on
-`54.116.93.176:443`, with tailscaled transport on UDP 41641. The old EC2 instance and security group were removed after backup
-verification on 2026-11-15 at approximately 06:15 UTC. Lightsail is the only relay. The parent release task owns final application integration.
-The completed read-only inspection and exact validation results are recorded
-in [the implementation handoff](INSPECTION.md).
-Current deployment and capacity results are recorded in [the deployment report](DEPLOYED.md).
+systemd. There is no shared public relay: install it on a machine you run, then
+name that host in Latch on both ends. Examples use `relay.example.com`.
+The original read-only inspection is recorded in [the implementation
+handoff](INSPECTION.md).
 
 ## Build and test
 
@@ -48,7 +44,7 @@ share the corresponding IPv4 admission key. Network-specific translation
 normally reaches the daemon through a translator's IPv4 source. Native IPv6
 and unrecognized translated IPv6 sources share a /64 admission key.
 
-Use a public WebPKI certificate whose SAN includes `relay.latch.rune.foo`.
+Use a public WebPKI certificate whose SAN includes `relay.example.com`.
 The production certificate currently uses Certbot standalone HTTP-01. Switch it
 to the webroot authenticator during this upgrade using the steps below. The
 updated unit owns TCP 80 for the anonymous probe and ACME webroot. The enabled
@@ -156,8 +152,6 @@ high/max limits. Live process limits are applied without daemon restarts.
 The existing `ens5` queues already use fq. Verify effective qdiscs after link
 recreation. `tune-host.sh` additionally masks unnecessary Ubuntu modem,
 multipath, removable-media and firmware services on this dedicated host.
-The deployment report explains each value and the retained no-swap profile.
-[Applied tuning](DEPLOYED.md#persistent-relay-tuning)
 
 For an upgrade, back up the executable, unit and drop-ins, operator limits,
 budget and quota to a dated root-only directory. Keep an off-host copy with
@@ -234,51 +228,13 @@ recreation of an instance require a deliberate current-ledger migration.
 
 ## Monthly cost and proration
 
-Live Seoul API results on 2026-11-15 showed `small_3_0` at $12/month with 2 GiB,
-2 vCPUs and 3,072 GB transfer, and `micro_3_0` at $7/month with 1 GiB, 2 vCPUs and
-2,048 GB. These are Linux bundles with public IPv4. Retain the current small
-bundle for the combined workload's RAM, CPU baseline and transfer headroom.
-The free burst capacity can hide an inadequate sustained baseline in a short test.
-
-AWS documents a 10% baseline per vCPU for the $7/1 GiB plan and 20% per vCPU
-for the $12/2 GiB plan, equivalent to 0.2 and 0.4 continuously available vCPU
-across each two-vCPU instance. Measure the native relay's actual crypto load
-on that CPU and watch credits during the intended session duration.
-[AWS CPU baseline documentation](https://docs.aws.amazon.com/lightsail/latest/userguide/baseline-cpu-performance.html)
-
-Inbound and outbound transfer both consume the Lightsail allowance. Overage for
-Seoul instance internet egress is $0.13/GB in the live AWS FAQ. Instance charges
-are hourly and capped at the monthly price. For this deployment, conservatively
-prorate the transfer budget by the remaining fraction of the UTC month, subtract
-other usage and leave headroom. Confirm the actual current-month allowance in
-AWS billing before raising that ceiling. The live FAQ describes monthly pooled
-allowances and preserved usage after deletion/recreation. It does not establish
-a partial-month transfer formula. Retain a substantial reserve for TLS, transport
-overhead and management traffic. At month rollover the relay's automatic quota
-reset retains the configured numeric ceiling, so raise a first-month pilot
-ceiling only after confirming the next month's provider allowance.
-
-At a continuous 20 Mbps forwarded stream, 30 days consume approximately 6.48 TB
-in one direction and 12.96 TB combined, before transport overhead. Session count
-and transfer budget constrain economical use much earlier than advertised
-network peak speed. An attached Lightsail static IP has no additional charge.
-An unattached static IP and retained snapshots can accrue charges. Stopped
-Lightsail instances continue billing until deleted. Verify current prices and
-proration immediately before provisioning.
-
-Sources are the live `aws lightsail get-bundles --region ap-northeast-2` response,
-[AWS Lightsail pricing](https://aws.amazon.com/lightsail/pricing/) and
-[AWS Lightsail FAQ](https://aws.amazon.com/lightsail/faq/).
+Check your provider's CPU baseline, burst credits and monthly transfer allowance.
+Free burst capacity can hide an inadequate sustained baseline in a short test.
+Inbound and outbound transfer usually both count: a continuous 20 Mbps stream
+moves about 12.96 TB combined in 30 days, before transport overhead. Set the
+relay's quota below the provider's allowance.
 
 ## Provisioning and health
-
-Follow the Lightsail operating guide for the combined box, bundle comparison,
-monthly transfer model, credit expiration, IPv6/DNS findings and exact teardown
-state. At an assumed 60 hours/month and 20 Mbps with 10% overhead, the provider
-cost is about $12/month. The native 500-GB guard allows about 25.3 such hours.
-The Free Tier API reported $162 remaining credit and a FREE-plan expiration
-of 2026-12-21. The recurring instance cost is Lightsail `small_3_0` only.
-[Lightsail operations](LIGHTSAIL.md)
 
 On the new machine, inspect system state without dumping secrets.
 
@@ -300,7 +256,7 @@ reboot. The transport's authorized control path must remain reachable to obtain
 fresh grants and keys during recovery.
 
 Measure a sustained session beyond the instance's available burst capacity.
-Inspect Lightsail `BurstCapacityPercentage`, `BurstCapacityTime`, CPU and
+Inspect the provider's burst-capacity, CPU and
 network metrics alongside process RSS, CPU and kernel allowance counters.
 Confirm the quota remains unchanged across an idle reboot and increases under
 traffic. Recovery must retain the same ledger. This kit supplies daemon process
@@ -315,15 +271,15 @@ capabilities and keys.
 
 ```sh
 cargo build --locked --release -p latch-relay --example paired_probe
-target/release/examples/paired_probe relay.latch.rune.foo 600 5 60
-target/release/examples/paired_probe relay.latch.rune.foo 60 5 120
+target/release/examples/paired_probe relay.example.com 600 5 60
+target/release/examples/paired_probe relay.example.com 60 5 120
 # Optional 30-second quarter-bitrate warm-up, retaining 60 fps throughout.
-target/release/examples/paired_probe relay.latch.rune.foo 3600 20 60 30
+target/release/examples/paired_probe relay.example.com 3600 20 60 30
 # Force each carrier and print grant/lane carrier diagnostics.
-target/release/examples/paired_probe relay.latch.rune.foo 40 5 60 10 native
-target/release/examples/paired_probe relay.latch.rune.foo 40 20 60 10 websocket
+target/release/examples/paired_probe relay.example.com 40 5 60 10 native
+target/release/examples/paired_probe relay.example.com 40 20 60 10 websocket
 # Optional explicit local HTTP CONNECT proxy, with public relay TLS verification.
-target/release/examples/paired_probe relay.latch.rune.foo 6 1 30 0 websocket 127.0.0.1:3128
+target/release/examples/paired_probe relay.example.com 6 1 30 0 websocket 127.0.0.1:3128
 ```
 
 The arguments are hostname, total seconds, target Mbps, source fps, optional
@@ -348,8 +304,7 @@ in `accepted_not_received`. A terminal transport failure exits with an error.
 
 The earlier cold 20-Mbps/60-fps campus test timed out. A warmed run sustained roughly
 20 Mbps for 106 seconds after its 30-second warm-up, then hit the unchanged
-750 ms deadline. Use [the deployment report](DEPLOYED.md) for the measured
-operating range and limitations. Matched 2026-11-15 runs completed the 5- and
+750 ms deadline. Matched 2026-11-15 runs completed the 5- and
 20-Mbps targets with warm-up. The 50-Mbps attempts timed out before and after
 tuning. Windows SFTP over the migrated peer path measured 3.10 Mbps.
 [Consolidation measurements](results/consolidation-20261115/README.md)
@@ -361,7 +316,7 @@ during a bounded test using the supplied sampler.
 sudo python3 deploy/relay-tcp/sample-capacity.py 3700 --interval 30
 ```
 
-The sampler emits UTC timestamps and one-core CPU percentages. Fetch Lightsail
+The sampler emits UTC timestamps and one-core CPU percentages. Fetch the provider's
 CPU and burst-capacity metrics over the same UTC interval. Separate application
 test overlap when interpreting global daemon counters.
 

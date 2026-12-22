@@ -269,31 +269,30 @@ is unusable and the authorized Tailscale control connection still works.
 The toolbar shows **Latch relay · TLS** or **Latch relay · WebSocket** when that route is active,
 with **via proxy** when a CONNECT tunnel carries it.
 
-Open **Settings → Stream relay** to change **Recover automatically through
-the Latch relay** or **Relay hostname** and its port. The default is
-`relay.latch.rune.foo`, port `443`, with recovery enabled. The dedicated
-AWS Lightsail relay has public TLS, four concurrent session slots, and a
-monthly transfer budget. If it is unavailable or full, Latch keeps trying
-the original path within its recovery limits.
+Latch has no default relay, so this is off until you name one you run with the
+[relay kit](../deploy/relay-tcp/README.md). Open **Settings → Stream relay**,
+enter the **Relay hostname** and port, and turn on **Recover automatically
+through your Latch relay**. If the relay is unavailable or full, Latch keeps
+trying the original path within its recovery limits. The shared relay in 6.0
+and 6.1 was shut down in December 2026; settings that still name it are ignored.
 
-Turning off recovery opts this viewer out. For a sharing machine, edit the
-existing `host.toml` in Latch's settings folder and restart its background
-service to apply the policy. A custom endpoint must match on both machines.
+For a sharing machine, edit the existing `host.toml` in Latch's settings folder
+and restart its background service. The endpoint must match on both machines.
 The equivalent viewer configuration is in `client.toml`.
 
 ```toml
 # host.toml
 [relay]
-enabled = false
-host = "relay.latch.rune.foo"
+enabled = true
+host = "relay.example.com"
 port = 443
 ```
 
 ```toml
 # client.toml
 [stream.relay]
-enabled = false
-host = "relay.latch.rune.foo"
+enabled = true
+host = "relay.example.com"
 port = 443
 ```
 
@@ -318,7 +317,7 @@ a new relay route. The monthly ledger survives daemon restarts.
 The toolbar names the current media transport. “Tailscale UDP” uses Tailscale's
 reported path, shown as Direct, Via your relay, Your relay dropped (Tailscale left your
 relay after packet loss and uses DERP until it finds it again), or Relayed via a DERP city.
-“Latch relay” uses the public relay for video, sound and input. Open
+“Latch relay” uses your native relay for video, sound and input. Open
 Stream performance for its Tailscale route or relay carrier, the reason, and how long that media path has been in
 use. A brief notice appears when the path changes, for example “UDP is losing
 17% of packets”, “UDP is blocked on this network”, or “UDP recovered”.

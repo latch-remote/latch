@@ -19,8 +19,8 @@ for all six directions.
 
 Version 6 adds a native TCP/TLS relay for unusable UDP media, with
 end-to-end encryption, independent video and priority lanes, and bounded
-admission and durable transfer quota. A dedicated AWS Lightsail endpoint
-serves public TLS. Runtime tests cover recovered-UDP switch-back, relay
+admission and durable transfer quota. The relay is
+self-hosted; the shared endpoint was shut down in December 2026. Runtime tests cover recovered-UDP switch-back, relay
 restart and finite grant renewal. Synthetic campus sessions exercise the
 actual relay; see the field report for measured behavior. Large-concurrency
 capacity remains unmeasured.

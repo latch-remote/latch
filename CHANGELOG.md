@@ -6,6 +6,9 @@ GitHub release notes, so each version gets a heading of the form
 
 ## Unreleased
 
+- Remove the default relay. The shared relay at `relay.latch.rune.foo` was
+  shut down, so automatic relay recovery is now off until you name a relay you
+  run, and older settings that still point to it are ignored.
 - Keep Windows mouse and keyboard input responsive when a foreground game
   denies cursor confinement, including through the elevated input helper.
 - Fix stretched letter spacing in wrapped menu help text.

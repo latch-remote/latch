@@ -1694,7 +1694,7 @@ mod tests {
         let relay = Path {
             direct: Some(false),
             relay: "tok".into(),
-            peer_relay: "54.116.93.176:443:vni:908".into(),
+            peer_relay: "203.0.113.7:443:vni:908".into(),
             ..Default::default()
         };
         let derp = Path {

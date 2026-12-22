@@ -557,11 +557,11 @@ mod tests {
     fn relay_settings_persist_and_unchanged_fields_preserve_disk_edits() {
         let before = ClientConfig::default();
         let mut after = before.clone();
-        after.stream.relay.enabled = false;
+        after.stream.relay.enabled = true;
         let mut disk = before.clone();
         disk.stream.relay.host = "custom.example".into();
         disk.apply_changes(&before, &after);
-        assert!(!disk.stream.relay.enabled);
+        assert!(disk.stream.relay.enabled);
         assert_eq!(disk.stream.relay.host, "custom.example");
         after.stream.relay.host = "another.example".into();
         after.stream.relay.port = 8443;

@@ -379,10 +379,12 @@ pub struct DrawCursor {
     pub draw: bool,
 }
 
-/// Change this single default when the production relay is provisioned.
-pub const DEFAULT_RELAY_HOST: &str = "relay.latch.rune.foo";
+/// The shared relay that 6.x builds used by default. It was shut down in December 2026, and
+/// settings files saved by those builds still name it.
+pub const RETIRED_RELAY_HOST: &str = "relay.latch.rune.foo";
 
-/// Local policy. A peer cannot supply an endpoint outside this configuration.
+/// Local policy. A peer cannot supply an endpoint outside this configuration. There is no
+/// default relay: recovery stays off until someone names a relay they run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RelaySettings {
@@ -393,10 +395,17 @@ pub struct RelaySettings {
 impl Default for RelaySettings {
     fn default() -> Self {
         Self {
-            enabled: true,
-            host: DEFAULT_RELAY_HOST.into(),
+            enabled: false,
+            host: String::new(),
             port: 443,
         }
+    }
+}
+impl RelaySettings {
+    /// Whether a usable relay is configured. The retired host never is.
+    pub fn active(&self) -> bool {
+        let host = self.host.trim().trim_end_matches('.');
+        self.enabled && !host.is_empty() && !host.eq_ignore_ascii_case(RETIRED_RELAY_HOST)
     }
 }
 
