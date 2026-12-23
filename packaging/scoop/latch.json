@@ -1,7 +1,7 @@
 {
     "version": "6.1.1",
     "description": "Low-latency desktop and game streaming between your own computers over Tailscale.",
-    "homepage": "https://github.com/latch-remote/latch",
+    "homepage": "https://github.com/latch-remote/latch-releases",
     "license": "GPL-3.0-or-later",
     "notes": [
         "Latch is installed to $env:LOCALAPPDATA\\Latch, with Start Menu and Desktop shortcuts and an entry in Settings > Apps.",

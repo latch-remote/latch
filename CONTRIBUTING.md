@@ -12,11 +12,8 @@ all on Linux, an HDR monitor), moves it further than most patches.
 - **Code:** read on.
 
 Development issues, discussions and pull requests require access to the
-private source repository. Public releases contain the corresponding GPL
-source snapshot `latch-<version>-source.tar.gz`, including build inputs and
-license notices. Private measurement dumps and account-specific deployment
-records are excluded; deployment scripts remain included. Download and extract that archive to build without source
-repository access. The public distribution repository holds releases.
+private source repository. The public distribution repository holds the
+releases, which contain binaries only.
 [Public releases](https://github.com/latch-remote/latch-releases/releases)
 
 Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
@@ -198,19 +195,15 @@ Maintainers align the workspace version, local path package requirements
 and `latch-*` package entries in `Cargo.lock`, then date the matching
 changelog section. `cargo metadata --locked` verifies the manifest and lock
 before a `v*` tag is pushed. The release workflow tests and builds macOS,
-Windows and Linux assets, exports corresponding source from the tag, and
-prepares an allowlisted public asset set. A distribution-scoped App token
+Windows and Linux assets and prepares an allowlisted public asset set. A distribution-scoped App token
 creates a draft, verifies uploaded bytes, and publishes it only after the
 asset set passes validation. The public distribution tag belongs to that
 repository's history.
 
-Every release includes `release.json`, `SHA256SUMS`, `LICENSE`, `NOTICE`
-and `latch-<version>-source.tar.gz`. The manifest binds exact version-tagged
-URLs, byte sizes and SHA-256 digests. Source exports preserve workspace
-build inputs, the release packaging workflow, and third-party notices while
-excluding other repository automation, site assets and private operational
-records. Consumer update requests are
-anonymous. Installed Mac and Windows copies update from this manifest.
+Every release includes `release.json`, `SHA256SUMS`, `LICENSE` and `NOTICE`,
+and no source: the publisher rejects any asset outside its allowlist. The
+manifest binds exact version-tagged URLs, byte sizes and SHA-256 digests.
+Consumer update requests are anonymous. Installed Mac and Windows copies update from this manifest.
 User-owned Linux release binaries update through the local service, while
 package-managed and image installs show deployment-specific instructions.
 

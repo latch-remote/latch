@@ -69,7 +69,7 @@ termination, cursor-ordering and shorter receive-poll changes have native
 test coverage only. The relay has four
 session slots; these measurements do not establish capacity for thousands
 of simultaneous relayed users. Raw field records remain in the private
-development repository rather than the corresponding-source archive.
+development repository.
 
 ## Hardware
 

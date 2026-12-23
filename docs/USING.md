@@ -395,8 +395,7 @@ switch and a **Check now** button.
 
 Version 6 downloads and update checks need no GitHub login. Legacy
 `github_token` and `LATCH_GITHUB_TOKEN` settings are ignored by this public
-distribution path. Development source requires repository access, or you
-can build the corresponding source snapshot attached to each public release.
+distribution path. Development source requires repository access.
 Hosts installed before 3.1 need a local or
 SSH installation of a current release: a Latch 5 viewer cannot stream the
 retired protocol to upgrade them. Mac builds are ad-hoc signed, so macOS may
@@ -581,13 +580,9 @@ continuity across an update remain untested because no Linux desktop machine was
    UDP streaming and do not negotiate this extension.
 
 Latch 4.x and 5.x use the source repository's releases for update checks.
-From 6.1.0, each release is also published there while that repository is
-public. Older Macs can update themselves and push the Windows host to PCs,
-and a 5.x PC can verify an update pushed by a new Mac.
-Update these installs before the source repository becomes private.
-When it becomes private, 4.x and 5.x installs lose automatic updates.
-Installs that miss this window need the one-time manual install above,
-or a local/SSH handover, to reach the public manifest updater.
+That repository is private, so they no longer find updates. They need the
+one-time manual install above, or a local/SSH handover, to reach the public
+manifest updater.
 [Public releases](https://github.com/latch-remote/latch-releases/releases/latest)
 
 ## Staying reachable

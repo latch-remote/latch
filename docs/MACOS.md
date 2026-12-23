@@ -60,13 +60,11 @@ open /Applications/Latch.app
 The digest comes from GitHub alongside the artifact, not an independent
 publisher signature. Ad-hoc signature verification checks bundle consistency.
 
-The corresponding source snapshot on the release page also contains
-`scripts/install-macos-release.sh`. From the extracted source, run
+With access to the development repository, you can instead run
 `bash scripts/install-macos-release.sh` for the manifest-verified installer.
 It uses macOS tools (`curl`, `sed`, `shasum`), checks digest, size and ad-hoc
 signature, swaps the app into `/Applications`, then opens it. The script
-needs no GitHub CLI or credentials. The development repository requires
-access, so its raw script URL is unsuitable for public installation.
+itself needs no GitHub CLI or credentials.
 
 The `xattr` step is required for a browser download. The app is ad-hoc
 signed rather than signed with an Apple Developer ID, and macOS 15 reports

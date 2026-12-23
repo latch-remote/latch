@@ -3,6 +3,7 @@
 
 Preparation is offline. Only the publish commands use GH_TOKEN and GitHub's API.
 The distribution tag always refers to its own default-branch history.
+Releases carry binaries only: the source repository is private.
 
 `publish-bridge` also puts the archives that Latch 4.x and 5.x updaters look
 for on the source repository's own release for the same tag. Those versions
@@ -10,17 +11,14 @@ ask the source repository (through GitHub's rename redirects) for its latest
 release, so they find a new version only there, and only while it is public.
 """
 import argparse
-import gzip
 import hashlib
 import importlib.util
-import io
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import tomllib
 from urllib.parse import quote
@@ -51,18 +49,6 @@ VERSION = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
-# These public test credentials are required to build and run relay tests.
-TEST_CERTS = {
-    "crates/relay/tests/certs/ca.pem": "3ba85c89957262653b4c32e44f011eaa16d08553b5ad270d6512dffd0a88dd65",
-    "crates/relay/tests/certs/server.pem": "f337c365b6fef37b9f2c8465bc0f7f93043a9a5bdad09e1bb681127f970e9ee4",
-    "crates/relay/tests/certs/server-key.pem": "63fefef4719b362c2a501a1a9baf734c8472db7fac3903ed16eca1db4b6104d8",
-}
-SECRET = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|"
-    rb"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[A-Z0-9]{16})"
-)
-
-
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -81,9 +67,9 @@ def version_info(version, tag):
     return bool(pre)
 
 
-def expected_names(version):
+def expected_names():
     return {name for names in ARTIFACTS.values() for name in names if name not in LEGACY} | {
-        f"latch-{version.replace('+', '-')}-source.tar.gz", "LICENSE", "NOTICE", "SHA256SUMS", "release.json"
+        "LICENSE", "NOTICE", "SHA256SUMS", "release.json"
     }
 
 
@@ -115,95 +101,6 @@ def release_notes(root, version, required=True):
     return notes
 
 
-def check_source_file(name, data):
-    path = PurePosixPath(name)
-    require(not path.is_absolute() and ".." not in path.parts and "\\" not in name, "unsafe source path")
-    forbidden = {".git", ".aws", ".ssh", "target", "__pycache__", "node_modules", "dist", "dist.noindex"}
-    require(not forbidden.intersection(path.parts), f"incidental source path: {name}")
-    fixture = name in TEST_CERTS and hashlib.sha256(data).hexdigest() == TEST_CERTS[name]
-    lower = path.name.lower()
-    example = lower in {".env.example", "env.example"}
-    secret_name = (
-        lower == ".env" or lower.startswith(".env.")
-        or lower in {"credentials", "id_rsa", "id_ed25519"}
-        or lower.endswith((".pem", ".key", ".p12", ".pfx", ".keystore"))
-    )
-    require(not secret_name or example or fixture, f"secret-like source filename: {name}")
-    require(fixture or SECRET.search(data) is None, f"secret-like source contents: {name}")
-
-
-def excluded_source(name):
-    # Packaging commands live in this workflow and belong with build scripts.
-    if name in {".github", ".github/workflows", ".github/workflows/release.yml"}:
-        return False
-    return (name.split("/")[0] in {".github", "site"}
-            or name == "docs/measurements" or name.startswith("docs/measurements/")
-            or name == "deploy/relay-tcp/results" or name.startswith("deploy/relay-tcp/results/")
-            or name in {
-                "deploy/relay-tcp/INSPECTION.md", "deploy/relay-tcp/DEPLOYED.md",
-                "deploy/relay-tcp/LIGHTSAIL.md",
-            })
-
-
-def source_archive(root, revision, version, destination):
-    """Export tracked tag bytes, retaining build inputs and third-party notices."""
-    prefix = f"latch-{version}/"
-    names = set()
-    tree = {}
-    for entry in git(root, "ls-tree", "-r", "-z", revision).split(b"\0"):
-        if not entry:
-            continue
-        metadata, path = entry.split(b"\t", 1)
-        name = path.decode()
-        if excluded_source(name):
-            continue
-        mode, kind, digest = metadata.decode().split()
-        require(kind == "blob" and mode in {"100644", "100755"}, f"source links and submodules forbidden: {name}")
-        tree[name] = digest
-    with tempfile.TemporaryFile() as raw:
-        subprocess.run(["git", "-C", str(root), "archive", "--format=tar", revision], stdout=raw, check=True)
-        raw.seek(0)
-        with tarfile.open(fileobj=raw) as source, destination.open("wb") as output:
-            # Stable gzip metadata makes draft reruns reproducible.
-            with (
-                gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as zipped,
-                tarfile.open(fileobj=zipped, mode="w|") as archive,
-            ):
-                for member in source:
-                    name = member.name.rstrip("/")
-                    if excluded_source(name):
-                        continue
-                    require(member.isdir() or member.isfile(), f"source links and special files forbidden: {name}")
-                    require(name not in names, f"duplicate source entry: {name}")
-                    names.add(name)
-                    if member.isfile():
-                        data = source.extractfile(member).read()
-                        check_source_file(name, data)
-                        require(name in tree, f"untracked source archive entry: {name}")
-                        blob = b"blob " + str(len(data)).encode() + b"\0" + data
-                        algorithm = "sha1" if len(tree[name]) == 40 else "sha256"
-                        require(hashlib.new(algorithm, blob).hexdigest() == tree[name], f"source bytes differ from tag: {name}")
-                    member.name = prefix + name
-                    member.pax_headers = {}
-                    if member.isfile():
-                        archive.addfile(member, io.BytesIO(data))
-                    else:
-                        archive.addfile(member)
-    require(set(tree) <= names, f"tracked source files missing from export: {sorted(set(tree) - names)}")
-    required = {
-        "Cargo.toml", "Cargo.lock", "LICENSE", "NOTICE", "scripts/bundle-macos.sh",
-        "scripts/install-host.ps1", "scripts/install-macos-release.sh",
-        ".github/workflows/release.yml",
-    }
-    workspace = tomllib.loads(git(root, "show", f"{revision}:Cargo.toml").decode())["workspace"]
-    required.update(f"{member}/Cargo.toml" for member in workspace["members"])
-    require(required <= names, f"source export missing build inputs: {sorted(required - names)}")
-    with tarfile.open(destination) as archive:
-        require({m.name.removeprefix(prefix) for m in archive} == names, "source export structure mismatch")
-        for name in ("Cargo.lock", "Cargo.toml", "LICENSE", "NOTICE"):
-            require(archive.extractfile(prefix + name).read() == git(root, "show", f"{revision}:{name}"), f"source export differs from tag: {name}")
-
-
 def manifest_for(directory, version):
     prerelease = version_info(version, f"v{version}")
     assets = []
@@ -230,13 +127,13 @@ def validate_plan(directory, tag):
     for asset in manifest["assets"]:
         require(type(asset) is dict and type(asset.get("size")) is int, "asset size must be an integer")
     version_info(version, tag)
-    require({path.name for path in directory.iterdir()} == expected_names(version), "release asset allowlist mismatch")
+    require({path.name for path in directory.iterdir()} == expected_names(), "release asset allowlist mismatch")
     for path in directory.iterdir():
         fingerprint(path)
     require(manifest == manifest_for(directory, version), "manifest does not match release bytes, URLs, version, or prerelease status")
     # SHA256SUMS covers payloads. The manifest hashes SHA256SUMS and payloads.
     # Neither SHA256SUMS nor release.json hashes itself or forms a cycle.
-    payloads = sorted(expected_names(version) - {"release.json", "SHA256SUMS"})
+    payloads = sorted(expected_names() - {"release.json", "SHA256SUMS"})
     sums = "".join(f"{fingerprint(directory / name)[1][7:]}  {name}\n" for name in payloads)
     require((directory / "SHA256SUMS").read_text() == sums, "SHA256SUMS does not match payloads")
     for arch in ("x64", "arm64"):
@@ -293,7 +190,6 @@ def prepare(root, artifacts, output, tag=None, bridge=None):
             shutil.copyfile(path, bridge / path.name)
     for name in ("LICENSE", "NOTICE"):
         (output / name).write_bytes(git(root, "show", f"{revision}:{name}"))
-    source_archive(root, revision, version, output / f"latch-{version.replace('+', '-')}-source.tar.gz")
     payloads = sorted(output.iterdir())
     (output / "SHA256SUMS").write_text("".join(f"{fingerprint(path)[1][7:]}  {path.name}\n" for path in payloads))
     (output / "release.json").write_text(json.dumps(manifest_for(output, version), indent=2) + "\n")
@@ -429,7 +325,7 @@ def publish(directory, tag, notes, api=None):
         })
     require(release["tag_name"] == tag and release["draft"] is True, "release must be the requested draft")
     release_id = release["id"]
-    sync_assets(api, REPO, release_id, directory, expected_names(manifest["version"]))
+    sync_assets(api, REPO, release_id, directory, expected_names())
     require(validate_plan(directory, tag) == manifest, "local release plan changed during publication")
     # Recheck both state and tag immediately before making the draft visible.
     current = api.request("GET", f"repos/{REPO}/releases/{release_id}")

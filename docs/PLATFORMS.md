@@ -337,8 +337,8 @@ keyboard/mouse/gamepad/clipboard/audio/HDR acceptance record.[^negotiation]
 | Windows x64 | `latch-windows-x64.zip` + bare `latch-host.exe`, `windows-latest`. Compatibility `brolink-windows-x64.zip` ships only on the source repository's bridge release. | Workspace tests, setup/parser/protection/uninstall CI. Native ARM64 Windows artifact **missing**.[^release] |
 | Linux x64 / arm64 | `latch-host-linux-x64.tar.gz` / `latch-host-linux-arm64.tar.gz` + individual `.sha256` files, Ubuntu 24.04 x64 / arm64. | Both native architectures build/test the unified executable. Tarballs include the native kit. glibc ≥2.39 baseline, GPU and compositor sessions unqualified.[^release] |
 
-The publisher also assembles the versioned source archive, `LICENSE`, `NOTICE`,
-`SHA256SUMS` and `release.json`, with provenance when configured. Workflow
+The publisher also assembles `LICENSE`, `NOTICE`, `SHA256SUMS` and
+`release.json`, with provenance when configured. Workflow
 configuration and publisher allowlist establish the intended asset set.[^release]
 
 Core shells out to an installed Tailscale CLI. Windows checks both Program

@@ -89,7 +89,7 @@ This repository has package definitions for Scoop, the AUR and Nix, in
 [packaging/](packaging/README.md). They install the same releases. Scoop
 installs from the [Latch bucket](https://github.com/latch-remote/scoop-bucket).
 The AUR and nixpkgs packages are not published yet, so those install from
-this repository.
+this repository and need access to it.
 
 **Scoop (Windows).**
 
@@ -103,9 +103,8 @@ Scoop runs the release's `install-host.ps1`, which installs Latch to
 `scoop update` installs a release only if it is newer than that copy.
 `scoop uninstall` leaves the copy in place; remove it from Settings > Apps.
 
-**Arch Linux.** `latch-remote-bin` packages the release binary and
-`latch-remote` builds the release's source. (`latch` on the AUR is another
-program.)
+**Arch Linux.** `latch-remote-bin` packages the release binary. (`latch` on
+the AUR is another program.)
 
 ```sh
 sudo pacman -S --needed git base-devel tailscale
@@ -133,12 +132,9 @@ server, follow the [native guide](deploy/native/README.md) instead.
 
 ### Moving from 4.x or 5.x
 
-Latch 4.x and 5.x look for updates in this repository, which also carries
-each release's macOS and Windows archives while it is public. Use
-**Check now** to update; a 5.x Windows host accepts the update a new Mac
-pushes. Update before this repository becomes private: after that those
-versions no longer find new releases. If **Check now** cannot find 6.1.1,
-install once from the public release page on each machine. On Windows,
+Latch 4.x and 5.x look for updates in this repository, which is now private,
+so they no longer find new releases. Install the current version once from the
+public release page on each machine; it then updates itself. On Windows,
 unzip the release and run its `install-host.ps1`. On macOS, replace the
 app as above. On Linux, replace the binary and restart the service using
 the native guide. Keep your settings folder.
@@ -205,10 +201,8 @@ Rust stable and the platform's linker are all it takes; on Linux, also the
 
 Development happens in the private
 [source repository](https://github.com/latch-remote/latch), which requires
-access. Each public release includes a corresponding GPL source snapshot
-named `latch-<version>-source.tar.gz`, with build scripts and license
-notices. Download and extract that snapshot to build without repository
-access. Downloads and the version 6 updater need no GitHub credentials.
+access. Public releases contain binaries only. Downloads and the version 6
+updater need no GitHub credentials.
 
 ```bash
 cargo run --release -p latch-host        # the app

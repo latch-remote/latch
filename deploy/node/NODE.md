@@ -29,12 +29,8 @@ need explicit `/dev/uinput` access; Compose does not provision it.
 ## One node
 
 Install Docker Engine and its Compose plugin on a Linux host with
-`/dev/net/tun`. Download `latch-<version>-source.tar.gz` and `SHA256SUMS`
-from the public release, verify the archive's SHA-256 and extract it.
-The source archive includes this container kit and its build inputs.
-[Public releases](https://github.com/latch-remote/latch-releases/releases/latest)
-
-Developers with private repository access can also clone it.
+`/dev/net/tun`. The container is built from source, so this needs access to
+the private repository. Clone it:
 
 ```bash
 git clone https://github.com/latch-remote/latch.git

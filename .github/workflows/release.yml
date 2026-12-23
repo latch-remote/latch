@@ -223,7 +223,7 @@ jobs:
         with:
           pattern: latch-*
           path: artifacts
-      - name: prepare bounded public asset set and corresponding source
+      - name: prepare bounded public asset set
         env:
           TAG_BUILD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |

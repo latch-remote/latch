@@ -1,6 +1,6 @@
 name: packaging
 
-# The Scoop manifest, the AUR packages and the Nix flake in packaging/ and
+# The Scoop manifest, the AUR package and the Nix flake in packaging/ and
 # flake.nix. Nothing here publishes; see packaging/README.md.
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      # Every hash against the release's SHA256SUMS and the tagged icon.
+      # Every hash against the release's SHA256SUMS.
       - name: manifests match their published release
         run: python3 scripts/bump-packaging.py --check
       - name: Scoop manifest schema
@@ -50,20 +50,16 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/scoop-schema.json" \
             https://raw.githubusercontent.com/ScoopInstaller/Scoop/e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f/schema.json
           check-jsonschema --schemafile "$RUNNER_TEMP/scoop-schema.json" packaging/scoop/latch.json
-      - name: desktop entry
+      - name: desktop entry and icon
         run: |
-          cmp packaging/aur/latch-remote/latch-host.desktop packaging/aur/latch-remote-bin/latch-host.desktop
+          cmp packaging/aur/latch-remote-bin/latch-host.png crates/core/assets/logo-1024.png
           sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils
-          desktop-file-validate packaging/aur/latch-remote/latch-host.desktop
+          desktop-file-validate packaging/aur/latch-remote-bin/latch-host.desktop
 
   aur:
     permissions:
       contents: read
-    name: aur (${{ matrix.package }})
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [latch-remote-bin, latch-remote]
+    name: aur (latch-remote-bin)
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     timeout-minutes: 60
@@ -81,7 +77,7 @@ jobs:
         run: |
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-          cp -r "packaging/aur/${{ matrix.package }}" /home/builder/pkg
+          cp -r "packaging/aur/latch-remote-bin" /home/builder/pkg
           chown -R builder: /home/builder/pkg
       - name: .SRCINFO matches the PKGBUILD
         working-directory: /home/builder/pkg
@@ -95,9 +91,9 @@ jobs:
           from="$(python3 -c 'import json; print(json.load(open("packaging/scoop/latch.json"))["version"])')"
           curl -fsSL "https://github.com/latch-remote/latch-releases/releases/download/v$from/SHA256SUMS" \
             | awk -v from="$from" '{ name = $2; i = index(name, from); if (i) name = substr(name, 1, i - 1) "9.9.9" substr(name, i + length(from)); print $1 "  " name }' > sums
-          python3 scripts/bump-packaging.py 9.9.9 --sums sums --icon crates/core/assets/logo-1024.png
+          python3 scripts/bump-packaging.py 9.9.9 --sums sums
           chown -R builder: "$work"
-          cd "packaging/aur/${{ matrix.package }}"
+          cd "packaging/aur/latch-remote-bin"
           grep -q '^pkgver=9.9.9$' PKGBUILD
           sudo -u builder makepkg --printsrcinfo | diff -u .SRCINFO -
       - name: namcap PKGBUILD
@@ -124,7 +120,7 @@ jobs:
           pacman -U --noconfirm ./*.pkg.tar.zst
           latch-host --version | tee version.log
           grep -Fx "latch-host $(sed -n 's/^pkgver=//p' PKGBUILD)" version.log
-          pacman -Qlq "${{ matrix.package }}"
+          pacman -Qlq "latch-remote-bin"
 
   nix:
     permissions:
