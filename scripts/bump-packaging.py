@@ -5,9 +5,9 @@
     scripts/bump-packaging.py --check   fail unless they match their release
 
 The hashes come from the release's SHA256SUMS on latch-remote/latch-releases,
-the icon from the tag in latch-remote/latch, and the desktop entry from this
-tree. Scoop's manifest, both PKGBUILDs with their .SRCINFO, and the Nix
-release-binary package are updated together; nothing is published.
+the icon and desktop entry from this tree. Scoop's manifest, the PKGBUILD with
+its .SRCINFO, and the Nix release-binary package are updated together; nothing
+is published.
 """
 import argparse
 import base64
@@ -21,10 +21,9 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGING = ROOT / "packaging"
 SCOOP = PACKAGING / "scoop" / "latch.json"
-AUR = [PACKAGING / "aur" / "latch-remote", PACKAGING / "aur" / "latch-remote-bin"]
+AUR = PACKAGING / "aur" / "latch-remote-bin"
 NIX_BIN = PACKAGING / "nix" / "bin.nix"
 RELEASES = "https://github.com/latch-remote/latch-releases/releases/download"
-ICON = "https://raw.githubusercontent.com/latch-remote/latch/v{version}/crates/core/assets/logo-1024.png"
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 NIX_ARCH = {"x64": "latch-host-linux-x64.tar.gz", "arm64": "latch-host-linux-arm64.tar.gz"}
 
@@ -75,15 +74,13 @@ def current_version():
     return json.loads(SCOOP.read_text())["version"]
 
 
-def plan(version, sums, icon_digest):
+def plan(version, sums):
     """Every file's new contents, keyed by path."""
     old = current_version()
     out = {}
 
-    def digest_for(name, package_dir):
-        if name == "logo-1024.png":
-            return icon_digest
-        local = package_dir / name
+    def digest_for(name):
+        local = AUR / name
         if local.is_file():
             return sha256(local.read_bytes())
         release_name = name.replace(old, version)
@@ -99,26 +96,25 @@ def plan(version, sums, icon_digest):
     arch["hash"] = sums[zip_name]
     out[SCOOP] = json.dumps(manifest, indent=4, ensure_ascii=False) + "\n"
 
-    for package_dir in AUR:
-        pkgbuild = (package_dir / "PKGBUILD").read_text()
-        srcinfo = (package_dir / ".SRCINFO").read_text()
-        replacements = {}
-        for source, digest in srcinfo_pairs(srcinfo):
-            replacements[digest] = digest_for(asset_name(source), package_dir)
-        for old_digest, new_digest in replacements.items():
-            pkgbuild = pkgbuild.replace(old_digest, new_digest)
-            srcinfo = srcinfo.replace(old_digest, new_digest)
-        pkgbuild = re.sub(r"(?m)^pkgver=.*$", f"pkgver={version}", pkgbuild)
-        srcinfo = re.sub(r"(?m)^\tpkgver = .*$", f"\tpkgver = {version}", srcinfo)
-        if version != old:
-            pkgbuild = re.sub(r"(?m)^pkgrel=.*$", "pkgrel=1", pkgbuild)
-            srcinfo = re.sub(r"(?m)^\tpkgrel = .*$", "\tpkgrel = 1", srcinfo)
-            srcinfo = "\n".join(
-                line.replace(old, version) if line.lstrip().startswith("source") else line
-                for line in srcinfo.split("\n")
-            )
-        out[package_dir / "PKGBUILD"] = pkgbuild
-        out[package_dir / ".SRCINFO"] = srcinfo
+    pkgbuild = (AUR / "PKGBUILD").read_text()
+    srcinfo = (AUR / ".SRCINFO").read_text()
+    replacements = {}
+    for source, digest in srcinfo_pairs(srcinfo):
+        replacements[digest] = digest_for(asset_name(source))
+    for old_digest, new_digest in replacements.items():
+        pkgbuild = pkgbuild.replace(old_digest, new_digest)
+        srcinfo = srcinfo.replace(old_digest, new_digest)
+    pkgbuild = re.sub(r"(?m)^pkgver=.*$", f"pkgver={version}", pkgbuild)
+    srcinfo = re.sub(r"(?m)^\tpkgver = .*$", f"\tpkgver = {version}", srcinfo)
+    if version != old:
+        pkgbuild = re.sub(r"(?m)^pkgrel=.*$", "pkgrel=1", pkgbuild)
+        srcinfo = re.sub(r"(?m)^\tpkgrel = .*$", "\tpkgrel = 1", srcinfo)
+        srcinfo = "\n".join(
+            line.replace(old, version) if line.lstrip().startswith("source") else line
+            for line in srcinfo.split("\n")
+        )
+    out[AUR / "PKGBUILD"] = pkgbuild
+    out[AUR / ".SRCINFO"] = srcinfo
 
     nix = NIX_BIN.read_text()
     nix = re.sub(r'(?m)^(  version = )"[^"]*";', rf'\g<1>"{version}";', nix)
@@ -138,7 +134,6 @@ def main():
     parser.add_argument("version", nargs="?", help="release version, without the v")
     parser.add_argument("--check", action="store_true", help="change nothing; fail if a file is out of date")
     parser.add_argument("--sums", help="a local SHA256SUMS instead of the release's")
-    parser.add_argument("--icon", help="a local logo-1024.png instead of the tag's")
     args = parser.parse_args()
     version = args.version or current_version()
     if not STABLE.fullmatch(version):
@@ -147,9 +142,8 @@ def main():
         parser.error("give a version, or --check")
 
     sums = release_sums(version, args.sums)
-    icon = Path(args.icon).read_bytes() if args.icon else fetch(ICON.format(version=version))
     stale = []
-    for path, text in plan(version, sums, sha256(icon)).items():
+    for path, text in plan(version, sums).items():
         if path.read_text() != text:
             stale.append(path.relative_to(ROOT))
             if not args.check:

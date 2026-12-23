@@ -77,7 +77,7 @@ Knowing the model makes a report more useful.
   public `release.json`, whoever sent it, and refuses one that is not newer.
   A Mac checks its download and the new app's ad-hoc code signature.
   Consumer requests carry no GitHub credentials. Releases carry
-  `SHA256SUMS`, `LICENSE`, `NOTICE` and corresponding source. Private-source
+  `SHA256SUMS`, `LICENSE` and `NOTICE`. Private-source
   provenance attestations are opt-in and unavailable by default. Mac builds
   are ad-hoc signed, Windows builds are unsigned, and Developer ID signing
   and notarization remain open work. The trust anchor is GitHub HTTPS and

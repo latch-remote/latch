@@ -6,6 +6,9 @@ GitHub release notes, so each version gets a heading of the form
 
 ## Unreleased
 
+- Release downloads no longer include a source archive.
+- Latch 4.x and 5.x no longer update themselves, because the repository they
+  check is private. Install the current version once from the release page.
 - Remove the default relay. The shared relay at `relay.latch.rune.foo` was
   shut down, so automatic relay recovery is now off until you name a relay you
   run, and older settings that still point to it are ignored.

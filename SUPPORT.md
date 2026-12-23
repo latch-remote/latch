@@ -16,6 +16,6 @@ guaranteed response time.
 Development issues and discussions require access to the private source
 repository. Include versions, operating systems, the toolbar's route and
 stats, and steps to reproduce when contacting a maintainer. Public releases
-and corresponding source snapshots are available without a GitHub login.
+are available without a GitHub login.
 [Releases](https://github.com/latch-remote/latch-releases/releases) ·
 [Maintainer contact](https://github.com/MrBeldum)

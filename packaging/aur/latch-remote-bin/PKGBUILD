@@ -1,4 +1,4 @@
-# Maintainer: Latch Contributors <https://github.com/latch-remote/latch>
+# Maintainer: Latch Contributors <https://github.com/latch-remote/latch-releases>
 #
 # The release's Linux host, as published. Built on Ubuntu 24.04 (glibc 2.39).
 # `latch` and `latch-bin` on the AUR are an unrelated program.
@@ -8,7 +8,7 @@ pkgver=6.1.1
 pkgrel=1
 pkgdesc='Low-latency desktop and game streaming between your own computers over Tailscale (release binary)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/latch-remote/latch'
+url='https://github.com/latch-remote/latch-releases'
 license=('GPL-3.0-or-later')
 # Linked: alsa-lib, glibc, gcc-libs. The rest is loaded at run time.
 depends=(
@@ -35,7 +35,7 @@ provides=('latch-remote')
 conflicts=('latch-remote')
 options=('!strip' '!debug')
 _releases=https://github.com/latch-remote/latch-releases/releases/download/v${pkgver}
-source=("latch-host-${pkgver}.png::https://raw.githubusercontent.com/latch-remote/latch/v${pkgver}/crates/core/assets/logo-1024.png"
+source=('latch-host.png'
         'latch-host.desktop')
 source_x86_64=("latch-host-linux-x64-${pkgver}.tar.gz::${_releases}/latch-host-linux-x64.tar.gz")
 source_aarch64=("latch-host-linux-arm64-${pkgver}.tar.gz::${_releases}/latch-host-linux-arm64.tar.gz")
@@ -53,5 +53,5 @@ package() {
   install -Dm755 "$dir/latch-host" "$pkgdir/usr/bin/latch-host"
   install -Dm644 "$dir/NOTICE" "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
   install -Dm644 latch-host.desktop "$pkgdir/usr/share/applications/latch-host.desktop"
-  install -Dm644 "latch-host-${pkgver}.png" "$pkgdir/usr/share/pixmaps/latch-host.png"
+  install -Dm644 latch-host.png "$pkgdir/usr/share/pixmaps/latch-host.png"
 }

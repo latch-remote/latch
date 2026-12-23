@@ -6,7 +6,6 @@ import io
 import json
 from pathlib import Path
 import subprocess
-import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -86,7 +85,7 @@ class ReleaseTests(unittest.TestCase):
         self.directory.mkdir()
         self.version = "6.0.0"
         self.tag = "v6.0.0"
-        for name in publisher.expected_names(self.version) - {"release.json", "SHA256SUMS"}:
+        for name in publisher.expected_names() - {"release.json", "SHA256SUMS"}:
             (self.directory / name).write_bytes(f"payload {name}".encode())
         for arch in ("x64", "arm64"):
             name = f"latch-host-linux-{arch}.tar.gz"
@@ -95,7 +94,7 @@ class ReleaseTests(unittest.TestCase):
         self.write_metadata()
 
     def write_metadata(self):
-        payloads = sorted(publisher.expected_names(self.version) - {"release.json", "SHA256SUMS"})
+        payloads = sorted(publisher.expected_names() - {"release.json", "SHA256SUMS"})
         (self.directory / "SHA256SUMS").write_text("".join(f"{publisher.fingerprint(self.directory / name)[1][7:]}  {name}\n" for name in payloads))
         (self.directory / "release.json").write_text(json.dumps(publisher.manifest_for(self.directory, self.version)))
 
@@ -103,7 +102,7 @@ class ReleaseTests(unittest.TestCase):
         manifest = publisher.validate_plan(self.directory, self.tag)
         self.assertFalse(manifest["prerelease"])
         self.assertEqual(manifest["tag_name"], self.tag)
-        self.assertEqual({asset["name"] for asset in manifest["assets"]}, publisher.expected_names(self.version) - {"release.json"})
+        self.assertEqual({asset["name"] for asset in manifest["assets"]}, publisher.expected_names() - {"release.json"})
         for asset in manifest["assets"]:
             data = (self.directory / asset["name"]).read_bytes()
             self.assertEqual(asset["size"], len(data))
@@ -191,7 +190,7 @@ class ReleaseTests(unittest.TestCase):
         api = FakeGitHub()
         publisher.publish(self.directory, self.tag, "Release notes", api)
         self.assertEqual(api.ref["object"]["sha"], "distribution-commit")
-        self.assertEqual(set(api.remote), publisher.expected_names(self.version))
+        self.assertEqual(set(api.remote), publisher.expected_names())
         patches = [call for call in api.calls if call[0] == "PATCH"]
         self.assertEqual(len(patches), 1)
         self.assertIs(patches[0][2]["draft"], False)
@@ -241,7 +240,7 @@ class ReleaseTests(unittest.TestCase):
         return bridge
 
     def test_legacy_archives_stay_out_of_the_distribution_release(self):
-        names = publisher.expected_names(self.version)
+        names = publisher.expected_names()
         self.assertFalse(names & set(publisher.LEGACY))
         self.assertLessEqual(set(publisher.BRIDGED), names)
         for name in publisher.LEGACY:
@@ -249,6 +248,15 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "allowlist"):
                 publisher.validate_plan(self.directory, self.tag)
             (self.directory / name).unlink()
+
+    def test_source_archives_are_never_published(self):
+        self.assertFalse([name for name in publisher.expected_names() if "source" in name])
+        (self.directory / f"latch-{self.version}-source.tar.gz").write_bytes(b"source")
+        self.write_metadata()
+        api = FakeGitHub()
+        with self.assertRaisesRegex(ValueError, "allowlist"):
+            publisher.publish(self.directory, self.tag, "Release notes", api)
+        self.assertEqual(api.calls, [])
 
     def test_bridge_copies_must_match_the_release_and_their_sums(self):
         bridge = self.make_bridge()
@@ -311,7 +319,6 @@ class ReleaseTests(unittest.TestCase):
 
     def test_prepare_splits_legacy_archives_into_the_bridge(self):
         root = Path(__file__).resolve().parent.parent
-        version = publisher.tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         artifacts = Path(self.temp.name) / "artifacts"
         artifacts.mkdir()
         for artifact, names in publisher.ARTIFACTS.items():
@@ -326,12 +333,10 @@ class ReleaseTests(unittest.TestCase):
             if args[0] == "rev-parse":
                 return b"revision"
             return (root / args[1].split(":", 1)[1]).read_bytes()
-        def export(_root, _revision, _version, destination):
-            destination.write_bytes(b"source archive")
         output, bridge = Path(self.temp.name) / "output", Path(self.temp.name) / "bridge-out"
-        with patch.object(publisher, "git", side_effect=git), patch.object(publisher, "source_archive", side_effect=export):
+        with patch.object(publisher, "git", side_effect=git):
             publisher.prepare(root, artifacts, output, None, bridge)
-        self.assertEqual({path.name for path in output.iterdir()}, publisher.expected_names(version))
+        self.assertEqual({path.name for path in output.iterdir()}, publisher.expected_names())
         self.assertEqual({path.name for path in bridge.iterdir()}, set(publisher.BRIDGE_NAMES))
         self.assertNotIn("brolink", (output / "release.json").read_text())
 
@@ -350,59 +355,6 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "more than one draft"):
             publisher.find_release(api, publisher.SOURCE_REPO, self.tag)
 
-    def test_source_scan_preserves_examples_and_rejects_obvious_secrets(self):
-        publisher.check_source_file("deploy/relay/.env.example", b"TOKEN=replace-me")
-        for name in (".env", "deploy/.env.production", "keys/release.pem", ".aws/credentials", "target/private.dump", "../outside"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                publisher.check_source_file(name, b"data")
-        for secret in (b"-----BEGIN " + b"PRIVATE KEY-----", b"ghp_" + b"a" * 36, b"AKIA" + b"X" * 16):
-            with self.assertRaises(ValueError):
-                publisher.check_source_file("scripts/config.txt", secret)
-
-    def test_source_export_retains_lock_build_inputs_and_licenses_and_excludes_dumps(self):
-        files = {
-            "Cargo.toml": b'[workspace]\nmembers = ["crates/core"]\n',
-            "Cargo.lock": b"exact tagged lockfile\n", "LICENSE": b"GPL-3.0-or-later", "NOTICE": b"third-party licenses",
-            "crates/core/Cargo.toml": b"[package]\n", "crates/core/src/lib.rs": b"pub fn example() {}",
-            "scripts/bundle-macos.sh": b"bundle", "scripts/install-host.ps1": b"install",
-            "scripts/install-macos-release.sh": b"install", ".cargo/config.toml": b"build configuration",
-            "docs/measurements/run/private.txt": b"dump", ".github/workflows/release.yml": b"workflow", "site/index.html": b"website",
-            ".github/workflows/ci.yml": b"private automation",
-            "deploy/relay-tcp/results/private.txt": b"operator record",
-            "deploy/relay-tcp/INSPECTION.md": b"operator inventory",
-            "deploy/relay-tcp/DEPLOYED.md": b"operator deployment record",
-            "deploy/relay-tcp/LIGHTSAIL.md": b"account-specific provisioning record",
-            "deploy/relay-tcp/install.sh": b"public install script",
-        }
-        raw = io.BytesIO()
-        with tarfile.open(fileobj=raw, mode="w") as archive:
-            for name, data in files.items():
-                member = tarfile.TarInfo(name)
-                member.size = len(data)
-                member.mode = 0o755 if name.endswith(".sh") else 0o644
-                archive.addfile(member, io.BytesIO(data))
-        def archive_command(command, stdout, **kwargs):
-            self.assertEqual(command[-1], "exact-tag-commit")
-            stdout.write(raw.getvalue())
-        def show(root, *args):
-            if args[0] == "ls-tree":
-                return b"".join(b"100644 blob " + hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest().encode() + b"\t" + name.encode() + b"\0" for name, data in files.items())
-            self.assertEqual(args[0], "show")
-            return files[args[1].split(":", 1)[1]]
-        destination = Path(self.temp.name) / "source.tar.gz"
-        with patch.object(publisher.subprocess, "run", side_effect=archive_command), patch.object(publisher, "git", side_effect=show):
-            publisher.source_archive(Path(self.temp.name), "exact-tag-commit", self.version, destination)
-        with tarfile.open(destination) as archive:
-            names = set(archive.getnames())
-            self.assertIn("latch-6.0.0/crates/core/src/lib.rs", names)
-            self.assertEqual(archive.extractfile("latch-6.0.0/Cargo.lock").read(), files["Cargo.lock"])
-            self.assertEqual(archive.getmember("latch-6.0.0/scripts/bundle-macos.sh").mode, 0o755)
-            self.assertFalse(any("measurements" in name or "/site/" in name for name in names))
-            self.assertIn(f"latch-{self.version}/.github/workflows/release.yml", names)
-            self.assertNotIn(f"latch-{self.version}/.github/workflows/ci.yml", names)
-            self.assertIn(f"latch-{self.version}/deploy/relay-tcp/install.sh", names)
-            self.assertFalse(any("/results/" in name or name.endswith(("/INSPECTION.md", "/DEPLOYED.md", "/LIGHTSAIL.md")) for name in names))
-
     def test_changelog_and_checked_out_tag_are_gated(self):
         root = Path(__file__).resolve().parent.parent
         self.assertTrue(publisher.release_notes(root, "5.3.0"))
@@ -414,7 +366,7 @@ class ReleaseTests(unittest.TestCase):
                 publisher.prepare(root, Path(self.temp.name), Path(self.temp.name) / "output", f"v{current_version}")
             notes.assert_not_called()
 
-    def test_input_artifact_duplicates_and_private_files_fail_before_export(self):
+    def test_input_artifact_duplicates_and_private_files_fail_before_output(self):
         root = Path(__file__).resolve().parent.parent
         artifacts = Path(self.temp.name) / "artifacts"
         artifacts.mkdir()
@@ -425,26 +377,11 @@ class ReleaseTests(unittest.TestCase):
         for extra in ("latch-windows-x64/latch-macos-arm64.tar.gz", "latch-windows-x64/private.dump"):
             path = artifacts / extra
             path.write_bytes(b"incidental")
-            with patch.object(publisher, "git", side_effect=[b"revision", (root / "Cargo.toml").read_bytes()]), patch.object(publisher, "source_archive") as export:
+            with patch.object(publisher, "git", side_effect=[b"revision", (root / "Cargo.toml").read_bytes()]):
                 with self.assertRaisesRegex(ValueError, "allowlist mismatch"):
                     publisher.prepare(root, artifacts, Path(self.temp.name) / "output")
-                export.assert_not_called()
+            self.assertFalse((Path(self.temp.name) / "output").exists())
             path.unlink()
-
-    def test_export_rejects_symlinks_and_omitted_tracked_source(self):
-        destination = Path(self.temp.name) / "source.tar.gz"
-        root = Path(self.temp.name)
-        link = b"120000 blob " + b"0" * 40 + b"\tcrates/core/src/lib.rs\0"
-        with patch.object(publisher, "git", return_value=link):
-            with self.assertRaisesRegex(ValueError, "links and submodules"):
-                publisher.source_archive(root, "revision", self.version, destination)
-        omitted = b"100644 blob " + b"0" * 40 + b"\tcrates/core/src/lib.rs\0"
-        def empty_archive(command, stdout, **kwargs):
-            with tarfile.open(fileobj=stdout, mode="w"):
-                pass
-        with patch.object(publisher, "git", return_value=omitted), patch.object(publisher.subprocess, "run", side_effect=empty_archive):
-            with self.assertRaisesRegex(ValueError, "missing from export"):
-                publisher.source_archive(root, "revision", self.version, destination)
 
     def test_remote_verification_streams_and_hashes_actual_bytes(self):
         api = publisher.GitHub()
