@@ -55,9 +55,14 @@ strip = true
 
 [profile.dev]
 opt-level = 1
+# File and line numbers for backtraces, without the variable and type
+# records that made up over 90% of the test binaries. For a debugger
+# session: CARGO_PROFILE_DEV_DEBUG=full cargo build
+debug = "line-tables-only"
 # The decoders and the protocol engine are too slow unoptimised.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 # egui-winit 0.31.1 with an OS-event callback, shared by all viewers.
 [patch.crates-io]
