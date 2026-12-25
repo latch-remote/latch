@@ -4307,51 +4307,6 @@ pub(crate) mod snapshots {
     }
 
     #[test]
-    #[ignore = "renders changed streaming UI text with a GPU"]
-    fn snapshots_client_migration() {
-        for (name, setup, size) in [
-            ("lobby", Setup::new(pcs()), TYPICAL),
-            ("lobby-many", Setup::new(many()), TYPICAL),
-            (
-                "waiting",
-                Setup::new(pcs()).step("Office", Step::Waiting, "Waiting for Office… 4s"),
-                MIN,
-            ),
-            (
-                "confirm-forget",
-                Setup::new(remembered()).tweak(|app| {
-                    app.confirm = Some(Confirm {
-                        node_id: "n2".into(),
-                        name: "Office".into(),
-                        action: Confirmable::Forget,
-                    })
-                }),
-                TYPICAL,
-            ),
-            (
-                "settings-full",
-                Setup::new(pcs()).page(Page::Settings),
-                egui::vec2(1280.0, 2300.0),
-            ),
-        ] {
-            let mut h = build(setup, size, 1.0, true);
-            save(
-                h.render().unwrap(),
-                &file_name("migration", name, size, 1.0),
-            );
-        }
-        let mut h = build(
-            Setup::new(pcs()).page(Page::Settings),
-            egui::vec2(1280.0, 3000.0),
-            1.0,
-            true,
-        );
-        h.get_by_label("Open-source notices").click();
-        h.run_steps(3);
-        save(h.render().unwrap(), "migration-open-source.png");
-    }
-
-    #[test]
     fn tagged_relay_nodes_stay_out_of_the_pc_list_and_in_discovery() {
         let disc = discovery_from_status(TAGGED_RELAY_STATUS);
         assert_eq!(

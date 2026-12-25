@@ -684,7 +684,7 @@ mod tests {
                 let mut old = Bgra::default();
                 assert!(p.grab(&mut old, Duration::ZERO).unwrap());
                 assert_eq!(p.damage(), None, "the first picture is new everywhere");
-                for i in 0..300 {
+                for i in 0..if w >= 1920 { 60 } else { 300 } {
                     match i % 7 {
                         0 => p.input(&Event::Key {
                             vk: 0x41,

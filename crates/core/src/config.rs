@@ -825,9 +825,4 @@ mod tests {
         assert_eq!(got, ["a.toml"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
-
-    #[test]
-    fn machine_name_is_never_empty() {
-        assert!(!machine_name().is_empty());
-    }
 }

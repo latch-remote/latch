@@ -163,7 +163,7 @@ assertions.
 | b | Drop tailnet UDP from startup | First frame ≤7 s, final 6 s on relay |
 | c | Drop UDP at 6 s, restore at 18 s | First frame ≤7 s, relay by 13 s, UDP within 70 s of restoration, final 6 s on UDP |
 | d1 | 17% bursty host-to-viewer UDP loss | Final 6 s ≥25 fps, ≤1 stall, longest freeze ≤1 s, delivered video ≥75% of requested 6 Mbps, stable UDP or relay path |
-| d2 | Host-to-viewer UDP policed to 3 Mbps | Same quality criteria as d1, real policer drops >0 |
+| d2 | Host-to-viewer UDP policed to 3 Mbps | Same quality criteria as d1, at least 50 real policer drops |
 | e | Only outbound TCP 443, with tailnet control exception | First frame ≤7 s, final 6 s on relay |
 | f | Drop relay TCP 443 from both endpoints while UDP is healthy | First frame ≤3 s, UDP throughout, zero relay SYNs reaching daemon |
 | g | Start with UDP denied, restore at 12 s, black-hole relay TCP at 14 s | Relay observed during 12–14 s, UDP observed during 14–20 s, continued session |
@@ -193,8 +193,8 @@ The measured netem drop fraction, `drops / (packets + drops)`, must be
 15–18% over at least 1,000 real media packets. An invalid impairment is ERROR.
 
 d2 uses a tc police action at 3 Mbps with an 8 KiB burst. The noise stream
-requests 6 Mbps and must produce policer drops and a measured one-second
-offered rate above 3 Mbps. Its filter/action statistics
+requests 6 Mbps and must see at least 50 policer drops. The peak one-second
+offered rate is recorded but not judged. Its filter/action statistics
 are saved alongside qdisc statistics. UDP feedback remains clean in both
 cases. Either path must meet every quality criterion, so relay fallback
 is expected when UDP cannot sustain the requested picture.

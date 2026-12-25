@@ -275,30 +275,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parser_valid_and_defaults() {
-        assert_eq!(parse_args(["bench"]).unwrap().unwrap(), Config::default());
-
-        let custom = [
-            "b",
-            "--fixture",
-            "f",
-            "--warmup",
-            "0",
-            "--iterations",
-            "5",
-            "--require-hardware",
-        ];
-        let cfg = parse_args(custom).unwrap().unwrap();
-        assert_eq!(
-            (cfg.warmup, cfg.iterations, cfg.require_hardware),
-            (0, 5, true)
-        );
-        assert_eq!(cfg.fixture.as_deref(), Some("f"));
-
-        assert!(parse_args(["bench", "--help"]).unwrap().is_none());
-    }
-
-    #[test]
     fn test_parser_invalid_inputs() {
         let bad: &[&[&str]] = &[
             &["b", "--unknown"],

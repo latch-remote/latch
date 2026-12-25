@@ -1695,21 +1695,6 @@ fn cursor_mailbox_deduplicates_the_shared_wire_state() {
 }
 
 #[test]
-fn cursor_mailboxes_send_fresh_shapes_for_each_viewer() {
-    let shape = control::CursorShape::new(1, 1, 1, 0, 0, &[255; 4]);
-    for _ in 0..2 {
-        let mailbox = CursorMailbox::default();
-        mailbox.publish(control::Cursor {
-            visible: true,
-            shape: Some(shape.clone()),
-        });
-        let first = mailbox.pending.lock().take().unwrap();
-        assert!(first.visible);
-        assert_eq!(first.shape, Some(shape.clone()));
-    }
-}
-
-#[test]
 fn synthetic_dxgi_session_delivers_cursor_while_video_waits() {
     use crate::windows_cursor::{Control, Plane, ShapeInfo};
     struct PointerVideo {

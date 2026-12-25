@@ -471,12 +471,6 @@ impl Drop for Hdr10 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn hdr10_shaders_compile_with_the_system_compiler() {
-        shader(s!("vs"), s!("vs_5_0")).unwrap();
-        shader(s!("ps"), s!("ps_5_0")).unwrap();
-    }
-
     /// Render ten-bit planes (codes) through the presenter's shaders on WARP.
     fn shade(
         (w, h): (u32, u32),

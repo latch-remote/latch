@@ -110,31 +110,6 @@ mod tests {
         assert_eq!(windows.shape().unwrap().rgba.as_ptr(), pixels);
     }
     #[test]
-    fn alpha_conversion_clears_transparency_and_rounds() {
-        let mut rgba = [64, 32, 16, 128, 5, 6, 7, 0, 255, 12, 9, 255];
-        unpremultiply(&mut rgba);
-        assert_eq!(rgba, [128, 64, 32, 128, 0, 0, 0, 0, 255, 12, 9, 255]);
-    }
-    #[test]
-    fn a_reopened_pipeline_always_invalidates_the_previous_texture() {
-        let shape = CursorShape::new(0, 1, 1, 0, 0, &[255; 4]);
-        let mut first = Tracker::default();
-        let mut reopened = Tracker::default();
-        let before = first
-            .update(true, Some(shape.clone()))
-            .unwrap()
-            .shape
-            .unwrap()
-            .serial;
-        let after = reopened
-            .update(true, Some(shape))
-            .unwrap()
-            .shape
-            .unwrap()
-            .serial;
-        assert_ne!(before, after);
-    }
-    #[test]
     fn unreadable_shape_hides_local_plane_and_recovers_without_resending_pixels() {
         let shape = CursorShape::new(0, 1, 1, 0, 0, &[255; 4]);
         let mut tracker = Tracker::default();

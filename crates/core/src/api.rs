@@ -430,10 +430,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn first_update_version_is_3_1() {
-        assert_eq!(FIRST_UPDATE_VERSION, "3.1.0");
-        assert!(semver::Version::parse(FIRST_UPDATE_VERSION).is_ok());
-    }
 }

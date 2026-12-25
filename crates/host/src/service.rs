@@ -1998,6 +1998,8 @@ mod tests {
     #[test]
     fn local_secret_protects_writes_and_private_status() {
         let svc = Service::new();
+        // With a known tunnel, loopback needs no `tailscale whois` process.
+        *svc.tun.lock() = Some(true);
         let local = "127.0.0.1:5".parse().unwrap();
         for path in ["/v1/quit", "/v1/display", "/v1/power"] {
             let req = Request {
@@ -2623,6 +2625,8 @@ mod tests {
         // user signed in here. Clipboard data and desktop control belong
         // to the account that owns this service. Updates require a published digest.
         let svc = Service::new();
+        // With a known tunnel, loopback needs no `tailscale whois` process.
+        *svc.tun.lock() = Some(true);
         let mut st = tailscale::Status::default();
         st.self_node.tailscale_ips = vec!["100.64.0.5".into(), "fd7a:115c:a1e0::5".into()];
         *svc.tailscale.lock() = Ok(st);
@@ -2711,6 +2715,8 @@ mod tests {
         // loopback with a form or text content type and no preflight. It
         // must not sleep the PC, stop the service or touch the clipboard.
         let svc = Service::new();
+        // With a known tunnel, loopback needs no `tailscale whois` process.
+        *svc.tun.lock() = Some(true);
         let local: SocketAddr = "127.0.0.1:5".parse().unwrap();
         for ct in [
             None,
@@ -2853,16 +2859,28 @@ mod tests {
     fn power_is_refused_when_the_owner_says_so() {
         let svc = Service::new();
         svc.cfg.lock().power_allowed = false;
+        // If the check above ever goes, this answers 409 instead of sleeping.
+        svc.power_pending.store(true, Ordering::Release);
+        let mut headers = json_header();
+        headers.push((
+            crate::local_control::HEADER.into(),
+            svc.local_secret.clone().unwrap(),
+        ));
         let r = svc.handle(
             "127.0.0.1:5".parse().unwrap(),
             &Request {
                 method: "POST".into(),
                 path: "/v1/power".into(),
-                headers: json_header(),
+                headers,
                 body: r#"{"action":"sleep"}"#.into(),
             },
         );
         assert_eq!(r.status, 403);
+        assert!(
+            r.body.contains("turned remote power actions off"),
+            "{}",
+            r.body
+        );
     }
 
     #[test]

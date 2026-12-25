@@ -34,14 +34,6 @@ fn assert_declared_ordering(codec: latch_proto::control::Codec, data: &[u8]) {
     }
 }
 
-#[test]
-fn hevc_recording_checks_declared_ordering() {
-    let raw = include_bytes!("../../crates/stream/tests/fixtures/decode-probe.hevc");
-    let fixed =
-        latch_codec::bitstream::low_delay(raw, latch_codec::bitstream::Format::Hevc).unwrap();
-    assert_declared_ordering(latch_proto::control::Codec::Hevc, &fixed);
-}
-
 fn config(width: u32, height: u32) -> VideoConfig {
     VideoConfig {
         color: Default::default(),

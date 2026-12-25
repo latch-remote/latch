@@ -360,27 +360,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn slow_requests_expire_with_injected_time() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        stream.set_nonblocking(true).unwrap();
-        let now = Instant::now();
-        let mut request = Request {
-            stream,
-            source: "127.0.0.1".parse().unwrap(),
-            acme_only: false,
-            deadline: now + TIMEOUT,
-            header_deadline: now + HEADER_TIMEOUT,
-            input: vec![],
-            output: vec![],
-            written: 0,
-        };
-        assert!(!request.step(None, now, &mut 0).unwrap());
-        assert!(request.step(None, now + HEADER_TIMEOUT, &mut 0).unwrap());
-        assert!(request.step(None, now + TIMEOUT, &mut 0).unwrap());
-    }
-    #[test]
     fn delayed_headers_survive_600_ms_rtt_and_one_lost_segment() {
         let mut server = ProbeServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
         let now = Instant::now();

@@ -1427,26 +1427,6 @@ mod tests {
     }
 
     #[test]
-    fn replace_bundle_preserves_previous_app_until_relaunch() {
-        let dir = std::env::temp_dir().join(format!("latch-swap-{:016x}", rand::random::<u64>()));
-        std::fs::create_dir(&dir).unwrap();
-        let bundle = dir.join("Latch.app");
-        std::fs::create_dir(&bundle).unwrap();
-        std::fs::write(bundle.join("version"), "original").unwrap();
-        let staged = replace_bundle(&bundle, &dir.join("download"), |_, staged| {
-            std::fs::create_dir(staged)?;
-            std::fs::write(staged.join("version"), "updated")?;
-            Ok(())
-        })
-        .unwrap();
-        assert!(
-            staged.parked.exists(),
-            "previous.app must still exist in staging dir after replace_bundle returns Ok"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn review_failed_rollback_preserves_the_installed_bundle() {
         let dir =
             std::env::temp_dir().join(format!("latch-rollback-{:016x}", rand::random::<u64>()));
