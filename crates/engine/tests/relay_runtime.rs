@@ -1331,15 +1331,17 @@ fn udp_policer_selects_relay_and_a_relay_close_recovers_in_under_a_second() {
         running.session.stats().mbps > 4.0
     });
     running.hold_key();
+    // Below the controller's 1 Mbps floor, so it cannot settle under the policer
+    // and stay on UDP before the damage counts.
     running
         .downstream
         .lock()
-        .set_bandwidth(3000, Duration::from_millis(5));
+        .set_bandwidth(800, Duration::from_millis(5));
     let start = Instant::now();
     // Unit tests pin detection to 0.8 s; this allows for a busy machine.
     running.wait(Duration::from_secs(5), || running.session.relay_active());
     eprintln!(
-        "3 Mbps UDP policer relay selection {:?}, sent/lost/duplicate {:?}",
+        "800 kbps UDP policer relay selection {:?}, sent/lost/duplicate {:?}",
         start.elapsed(),
         running.downstream.lock().counts()
     );
