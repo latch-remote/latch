@@ -233,22 +233,15 @@ fn request(port: u16) -> StreamRequest {
 
 fn record(mode: &str, frames: Vec<(video::EncodedVideo, VideoInfo)>, root: &Path) {
     let hardware = frames[0].1.hardware;
-    // Reserve TCP first. Windows can reserve TCP ranges independently of UDP.
-    let (server, listener) = (0..50)
-        .find_map(|_| {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            Server::bind(
-                port,
-                Options {
-                    relay: None,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .map(|server| (server, listener))
-        })
-        .expect("no loopback port free for both TCP and the engine UDP socket");
+    let (server, listener) = format::ports::retry_bind(|port| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let port = listener.local_addr()?.port();
+        let options = Options {
+            relay: None,
+            ..Default::default()
+        };
+        Ok((Server::bind(port, options)?, listener))
+    });
     let port = server.port();
     let running = server.clone();
     let host = std::thread::spawn(move || {
