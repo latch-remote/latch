@@ -146,10 +146,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # Every later step keeps --workspace: selecting one package changes the
+      # features Cargo picks and rebuilds the crates it already built.
       - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --locked --workspace --all-targets -E 'not binary(carrier_throughput)'
       - name: relay carrier timing
-        run: cargo test --locked -p latch-relay --test carrier_throughput -j 4 -- --nocapture
+        run: cargo nextest run --locked --workspace --all-targets --no-capture -E 'binary(carrier_throughput)'
       # The setup script is generated, so only a dump of it can be parsed.
       # Every plan shape, with names that need quoting, through the parser
       # of the Windows PowerShell that runs it; plus the shipped scripts.
@@ -166,7 +171,7 @@ jobs:
           $env:LATCH_DUMP_STAGE_SCRIPT = $stage
           $uninstall = Join-Path $env:RUNNER_TEMP "uninstall.ps1"
           $env:LATCH_DUMP_UNINSTALL_SCRIPT = $uninstall
-          cargo test -q --locked -p latch-host --lib the_generated_script_can_be_dumped_for_a_syntax_check
+          cargo nextest run --locked --workspace --all-targets -E 'package(latch-host) & kind(lib) & test(the_generated_script_can_be_dumped_for_a_syntax_check)'
           if ($LASTEXITCODE -ne 0) { throw "dumping the setup script failed" }
           $files = @('scripts\install-host.ps1', 'scripts\setup-protection.ps1', 'scripts\test-setup-protection.ps1', $out, $stage, "$stage.launch.ps1", $uninstall, "$uninstall.user.ps1")
           foreach ($f in $files) {
@@ -179,7 +184,7 @@ jobs:
         shell: powershell
         run: |
           $env:LATCH_DUMP_VDD_SCRIPT = Join-Path $env:RUNNER_TEMP 'vdd.ps1'
-          cargo test -q --locked -p latch-host --lib the_step_lists_every_mode_keeps_the_file_and_restarts_only_on_change
+          cargo nextest run --locked --workspace --all-targets -E 'package(latch-host) & kind(lib) & test(the_step_lists_every_mode_keeps_the_file_and_restarts_only_on_change)'
           if ($LASTEXITCODE -ne 0) { throw "dumping the display step failed" }
           scripts/test-vdd-setup.ps1 -Script $env:LATCH_DUMP_VDD_SCRIPT
       - name: setup rejects writable paths and reparse points
@@ -203,7 +208,7 @@ jobs:
           $env:LATCH_DUMP_RETIRE_SCRIPT = $script
           $env:LATCH_DUMP_RETIRE_OLD = $old
           $env:LATCH_DUMP_RETIRE_SERVICE = $svc
-          cargo test -q --locked -p latch-host --lib the_retire_step_can_be_dumped_for_a_windows_run
+          cargo nextest run --locked --workspace --all-targets -E 'package(latch-host) & kind(lib) & test(the_retire_step_can_be_dumped_for_a_windows_run)'
           if ($LASTEXITCODE -ne 0) { throw "dumping the retire step failed" }
           New-Item -ItemType Directory -Force $old | Out-Null
           Set-Content -LiteralPath (Join-Path $old 'old-state.json') -Value '{}'
@@ -231,7 +236,7 @@ jobs:
           $uninstall = Join-Path $env:RUNNER_TEMP 'run-uninstall.ps1'
           $env:LATCH_DUMP_SETUP_SCRIPT = $setup
           $env:LATCH_DUMP_UNINSTALL_SCRIPT = $uninstall
-          cargo test -q --locked -p latch-host --lib the_generated_script_can_be_dumped_for_a_syntax_check
+          cargo nextest run --locked --workspace --all-targets -E 'package(latch-host) & kind(lib) & test(the_generated_script_can_be_dumped_for_a_syntax_check)'
           if ($LASTEXITCODE -ne 0) { throw "dumping the scripts failed" }
           function AcIndex($setting) {
             $hex = [regex]::Matches((powercfg /query SCHEME_CURRENT SUB_SLEEP $setting | Out-String), '0x[0-9a-fA-F]{8}')
@@ -281,8 +286,11 @@ jobs:
       # independent decoder, never part of Latch.
       - name: ffmpeg for the encoder tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-nextest@0.9.154
       - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --locked --workspace --all-targets
 
   test-linux-update-systemd:
     permissions:
@@ -345,27 +353,21 @@ jobs:
       # needs client.conf, which pipewire-bin ships.
       - name: native deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libpipewire-0.3-dev pipewire-bin
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-nextest@0.9.154
       - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --locked --workspace --all-targets
       - name: Linux updater local-manifest fixture and rollback
-        run: cargo test --locked -p latch-core -j 4 linux_release_fixture_updates_and_rolls_back -- --nocapture
+        run: cargo nextest run --locked --workspace --all-targets --no-capture -E 'package(latch-core) & test(linux_release_fixture_updates_and_rolls_back)'
       - name: X11 capture recovery and media replay
         run: |
-          set -o pipefail
           sudo apt-get install -y --no-install-recommends xvfb xauth
-          xvfb-run -a cargo test --locked -p latch-client --lib -j 4 keyboard::linux::tests::watchdog_and_media_replay_restore_local_x11_delivery -- --ignored --exact 2>&1 | tee /tmp/latch-x11-test.log
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          output = Path("/tmp/latch-x11-test.log").read_text()
-          output = re.sub(r"\x1b\[[0-9;]*m", "", output)
-          assert len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.MULTILINE)) == 1, output
-          assert not re.search(r"^test result:.*\b0 passed;", output, re.MULTILINE), output
-          PY
+          xvfb-run -a cargo nextest run --locked --workspace --all-targets --run-ignored only -E 'package(latch-client) & kind(lib) & test(=keyboard::linux::tests::watchdog_and_media_replay_restore_local_x11_delivery)'
       - name: headless Wayland portal capture
         run: |
           sudo apt-get install -y --no-install-recommends sway swaybg grim pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-wlr dbus-daemon meson ninja-build libpipewire-0.3-dev libinih-dev libgbm-dev libdrm-dev libsystemd-dev wayland-protocols
-          cargo build --locked -p latch-engine --example wayland_smoke
+          cargo build --locked --workspace --example wayland_smoke
           # Ubuntu 24.04 ships xdpw 0.7, which requires DMA-BUF even for SHM.
           # Apply the SHM-only fixture workaround after the Rust checks.
           git clone --depth 1 --branch v0.7.1 https://github.com/emersion/xdg-desktop-portal-wlr.git "$RUNNER_TEMP/xdpw"
@@ -374,11 +376,11 @@ jobs:
           meson setup "$RUNNER_TEMP/xdpw/build" "$RUNNER_TEMP/xdpw" -Dman-pages=disabled -Dc_args="-include unistd.h"
           ninja -C "$RUNNER_TEMP/xdpw/build"
           LATCH_TEST_PORTAL_WLR="$RUNNER_TEMP/xdpw/build/xdg-desktop-portal-wlr" scripts/test-wayland.sh
-          layout_test=$(cargo test --locked -p latch-engine --lib --no-run --message-format=json | python3 -c 'import json,sys; print([m["executable"] for line in sys.stdin if (m := json.loads(line)).get("executable") and m.get("target", {}).get("name") == "latch_engine"][0])')
+          layout_test=$(cargo test --locked --workspace --all-targets --no-run --message-format=json | python3 -c 'import json,sys; print([m["executable"] for line in sys.stdin if (m := json.loads(line)).get("executable") and m.get("target", {}).get("name") == "latch_engine" and m["profile"]["test"]][0])')
           LATCH_TEST_PORTAL_WLR="$RUNNER_TEMP/xdpw/build/xdg-desktop-portal-wlr" scripts/test-wayland.sh "$layout_test" --ignored --exact linux::wayland::layout::tests::live_layout_maps_each_monitor_into_the_whole_desktop
       - name: native TCP relay deployment checks
         run: |
-          cargo build --locked -p latch-relay
+          cargo build --locked --workspace --bin latch-relay
           python3 deploy/relay-tcp/selftest.py --binary target/debug/latch-relay
 
   # Each takes seconds, and every job is billed a full minute.
