@@ -40,6 +40,14 @@ env:
   LATCH_NETENV_PROBE: "0"
   RUSTFLAGS: "-D warnings"
 
+# Linux and Windows jobs use Blacksmith's machines. To go back to GitHub's
+# without a commit, set the repository variables LINUX_X64_RUNNER to
+# ubuntu-24.04, LINUX_ARM64_RUNNER to ubuntu-24.04-arm and WINDOWS_RUNNER to
+# windows-latest. macOS stays on GitHub's, where it is cheaper; set
+# MACOS_RUNNER to blacksmith-6vcpu-macos-15 to move it. netlab.yml must stay:
+# Blacksmith's kernel cannot shape traffic with tc.
+# libasound2t64 is named in the apt lists because Blacksmith's ARM image lacks
+# it, and apt then picks a provider that conflicts with libasound2-dev.
 jobs:
   # Clippy, the tests and the release build share no compiled output, so each
   # gets its own runner.
@@ -51,13 +59,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-latest
+          - runner: ${{ vars.WINDOWS_RUNNER || 'blacksmith-8vcpu-windows-2025' }}
             platform: windows-x64
-          - runner: macos-15
+          - runner: ${{ vars.MACOS_RUNNER || 'macos-15' }}
             platform: macos-arm64
-          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
             platform: linux-x64
-          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404-arm' }}
             platform: linux-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -76,7 +84,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: native deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2t64 libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
@@ -88,13 +96,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-latest
+          - runner: ${{ vars.WINDOWS_RUNNER || 'blacksmith-8vcpu-windows-2025' }}
             platform: windows-x64
-          - runner: macos-15
+          - runner: ${{ vars.MACOS_RUNNER || 'macos-15' }}
             platform: macos-arm64
-          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
             platform: linux-x64
-          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404-arm' }}
             platform: linux-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -110,7 +118,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: native deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2t64 libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - name: release build
         if: runner.os == 'Windows'
         run: cargo build --locked --workspace --release
@@ -135,7 +143,7 @@ jobs:
   test-windows:
     permissions:
       contents: read
-    runs-on: windows-latest
+    runs-on: ${{ vars.WINDOWS_RUNNER || 'blacksmith-8vcpu-windows-2025' }}
     # A hung test fails the job instead of holding a runner for hours.
     timeout-minutes: 45
     steps:
@@ -264,7 +272,7 @@ jobs:
   test-macos:
     permissions:
       contents: read
-    runs-on: macos-15
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     # A hung test fails the job instead of holding a runner for hours.
     timeout-minutes: 45
     steps:
@@ -297,9 +305,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
             arch: x64
-          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404-arm' }}
             arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -312,13 +320,10 @@ jobs:
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: native deps
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2t64 libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - name: real systemd restart, health rollback and killed supervisor recovery
         run: bash scripts/test-linux-update-systemd.sh
 
-  # Set each runner variable only after verifying its Ubuntu 24.04 image
-  # and architecture with the provider (including optional Blacksmith).
-  # Unset variables use GitHub-hosted runners.
   test-linux:
     permissions:
       contents: read
@@ -327,10 +332,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
             arch: x64
             machine: x86_64
-          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404-arm' }}
             arch: arm64
             machine: aarch64
     runs-on: ${{ matrix.runner }}
@@ -349,7 +354,7 @@ jobs:
       # The Wayland unit tests load libpipewire at runtime, and its context
       # needs client.conf, which pipewire-bin ships.
       - name: native deps
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libpipewire-0.3-dev pipewire-bin
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2t64 libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libpipewire-0.3-dev pipewire-bin
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-nextest@0.9.154
@@ -384,7 +389,7 @@ jobs:
   selftests:
     permissions:
       contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.LINUX_X64_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -416,7 +421,7 @@ jobs:
   codec-conformance:
     permissions:
       contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.LINUX_X64_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
