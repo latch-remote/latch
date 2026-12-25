@@ -26,10 +26,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Blacksmith's Windows has no desktop to open the capture window on.
           - { runner: windows-latest, platform: windows-x86_64 }
           - { runner: macos-15, platform: macos-aarch64 }
-          - { runner: ubuntu-24.04, platform: linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, platform: linux-aarch64 }
+          - { runner: "${{ vars.LINUX_X64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}", platform: linux-x86_64 }
+          - { runner: "${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404-arm' }}", platform: linux-aarch64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +42,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Linux runtime and isolated display
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2t64 libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb
       - name: Build test peers and assert runner architecture
         run: python3 scripts/pairs.py build --runner ${{ matrix.platform }}
       - name: Record sessions and viewer control, run live loopback
@@ -72,8 +73,8 @@ jobs:
         include:
           - { runner: windows-latest, platform: windows-x86_64 }
           - { runner: macos-15, platform: macos-aarch64 }
-          - { runner: ubuntu-24.04, platform: linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, platform: linux-aarch64 }
+          - { runner: "${{ vars.LINUX_X64_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}", platform: linux-x86_64 }
+          - { runner: "${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-2vcpu-ubuntu-2404-arm' }}", platform: linux-aarch64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

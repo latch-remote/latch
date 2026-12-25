@@ -227,9 +227,12 @@ The publisher uses `vars.RELEASE_APP_ID` and
 `latch-remote/latch-releases`. Keep that installation scoped to distribution.
 The bridge job uses the workflow's own token with `contents: write` on this
 repository only.
-Linux jobs default to GitHub-hosted runners. Optional `LINUX_X64_RUNNER`
-and `LINUX_ARM64_RUNNER` variables select verified alternative runners.
-Blacksmith dashboard verification and capacity remain unconfirmed.
+CI runs Linux and Windows jobs on Blacksmith's machines and macOS on
+GitHub's. The hostile-network lab and the Windows pair recording also stay on
+GitHub's, because they need traffic shaping and a desktop. The repository
+variables `LINUX_X64_RUNNER`, `LINUX_ARM64_RUNNER`, `WINDOWS_RUNNER` and
+`MACOS_RUNNER` override the labels without a commit. Releases build on
+GitHub's runners unless the two Linux variables say otherwise.
 `PAGES_ENABLED` and `RELEASE_ATTESTATIONS_ENABLED` are opt-in after plan
 entitlement and configuration are verified. Private attestations are
 unavailable by default. Release signing and notarization remain open work.
