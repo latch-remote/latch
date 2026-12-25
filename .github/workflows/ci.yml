@@ -104,6 +104,8 @@ jobs:
         run: cargo build --locked --release -p latch-host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os != 'macOS'
+        # A convenience download. A full artifact quota must not fail the build.
+        continue-on-error: true
         with:
           name: latch-host-${{ matrix.platform == 'windows-x64' && 'windows' || matrix.platform }}
           path: target/release/latch-host${{ runner.os == 'Windows' && '.exe' || '' }}
@@ -359,7 +361,8 @@ jobs:
           cargo build --locked -p latch-relay
           python3 deploy/relay-tcp/selftest.py --binary target/debug/latch-relay
 
-  deploy-selftest:
+  # Each takes seconds, and every job is billed a full minute.
+  selftests:
     permissions:
       contents: read
     runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
@@ -370,44 +373,23 @@ jobs:
           persist-credentials: false
       - name: node kit selftest
         run: bash deploy/node/selftest.sh
-  native-display-selftest:
-    permissions:
-      contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y xauth
-      - run: bash deploy/native/selftest.sh
-  relay-selftest:
-    permissions:
-      contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: relay installer selftest
+        if: ${{ !cancelled() }}
         run: bash deploy/relay/selftest.sh
-
-  # Nothing Latch builds may compile C, C++ or assembler (docs/ENGINE.md).
-  native-audit:
-    permissions:
-      contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: native display selftest
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y xauth
+          bash deploy/native/selftest.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: ${{ !cancelled() }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ !cancelled() }}
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      # Nothing Latch builds may compile C, C++ or assembler (docs/ENGINE.md).
       - name: no C, C++ or assembler in the build graph
+        if: ${{ !cancelled() }}
         run: bash scripts/audit-native.sh
 
   # The H.264 decoder against the ITU-T H.264.1 conformance bitstreams:
