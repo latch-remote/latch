@@ -1208,3 +1208,87 @@ fn running_original_fixture_entry() {
         );
     }
 }
+
+#[test]
+fn a_running_service_records_recovery_once_the_journal_is_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let systemctl = dir.path().join("systemctl");
+    fs::write(
+        &systemctl,
+        "#!/bin/sh\n/bin/cat \"$LATCH_DATA_DIR/main-pid\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = helper("unwritable_journal_fixture_entry")
+        .env("LATCH_UNWRITABLE_JOURNAL", "1")
+        .env("LATCH_DATA_DIR", dir.path())
+        .env("PATH", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn unwritable_journal_fixture_entry() {
+    use std::os::unix::fs::MetadataExt;
+    if std::env::var_os("LATCH_UNWRITABLE_JOURNAL").is_none() {
+        return;
+    }
+    // Stands in for a full disk: files can be created, but not written to.
+    fn allow_file_writes(allowed: bool) {
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = if allowed { limit.rlim_max } else { 0 };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+    }
+    let path = linux::state_path().unwrap();
+    let load = || linux::UpdateState::load(&path).unwrap().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let original = fs::metadata(&exe).unwrap();
+    fs::write(
+        path.parent().unwrap().join("main-pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
+    let request =
+        |patch| linux::UpdateState::request(&exe, &Version::new(999, 0, patch), &[], &path);
+    let mut state = request(0).unwrap();
+    state.phase = linux::Phase::Swapping;
+    state.systemd = true;
+    state.supervisor = u32::MAX;
+    state.supervisor_start = Some("dead".into());
+    state.original = Some((original.dev(), original.ino()));
+    state.replacement = Some((original.dev(), 0));
+    state.save(&path).unwrap();
+
+    allow_file_writes(false);
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    monitor_with(
+        running.clone(),
+        std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        Duration::from_millis(50),
+    );
+    wait_for("streams to be admitted again", || {
+        !running.load(std::sync::atomic::Ordering::Acquire)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(load().phase, linux::Phase::Swapping);
+    assert!(request(1).unwrap_err().to_string().contains("unfinished"));
+
+    allow_file_writes(true);
+    wait_for("the recovery outcome in the journal", || load().terminal());
+    let recorded = load();
+    assert_eq!(recorded.phase, linux::Phase::Failed);
+    // The release that failed stays suppressed for automatic updates.
+    assert_eq!(recorded.failure, linux::FailureKind::Recovery);
+    request(1).unwrap();
+}

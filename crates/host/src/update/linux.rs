@@ -297,26 +297,55 @@ pub fn monitor(
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     issues: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
 ) {
-    std::thread::spawn(move || loop {
-        match reconcile() {
-            Ok(Some(state)) if !state.terminal() => (),
-            Ok(_) => {
-                running.store(false, std::sync::atomic::Ordering::Release);
-                break;
-            }
-            Err(e) => {
-                let problem = format!("Linux update recovery failed: {e:#}");
-                tracing::error!("{problem}");
-                let mut messages = issues.lock();
-                if !messages.contains(&problem) {
-                    messages.push(problem);
+    monitor_with(running, issues, Duration::from_secs(60));
+}
+
+fn monitor_with(
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    issues: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+    record_every: Duration,
+) {
+    std::thread::spawn(move || {
+        loop {
+            match reconcile() {
+                Ok(Some(state)) if !state.terminal() => (),
+                Ok(_) => break,
+                Err(e) => {
+                    let problem = format!("Linux update recovery failed: {e:#}");
+                    tracing::error!("{problem}");
+                    let mut messages = issues.lock();
+                    if !messages.contains(&problem) {
+                        messages.push(problem);
+                    }
+                    break;
                 }
-                running.store(false, std::sync::atomic::Ordering::Release);
-                break;
             }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        running.store(false, std::sync::atomic::Ordering::Release);
+        record_outcome(record_every);
     });
+}
+
+/// Recovery finishes even when its outcome cannot be written, for example on a
+/// full disk. The journal then still reads as unfinished, and every later
+/// update is refused. Keep trying until the outcome is on disk or another
+/// request has replaced it. Streams are not held up meanwhile.
+fn record_outcome(every: Duration) {
+    let mut unit = None;
+    loop {
+        match linux::state_path().and_then(|path| linux::UpdateState::load(&path)) {
+            Ok(Some(state))
+                if !state.terminal()
+                    && !state.alive()
+                    && *unit.get_or_insert_with(|| state.unit.clone()) == state.unit => {}
+            _ => return,
+        }
+        std::thread::sleep(every);
+        if let Err(error) = reconcile() {
+            tracing::warn!("could not finish recording the Linux update recovery: {error:#}");
+        }
+    }
 }
 
 pub fn supervise(exe: &Path, old_pid: u32, version: &Version, systemd: bool) -> Result<()> {

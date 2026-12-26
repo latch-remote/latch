@@ -70,3 +70,6 @@ toml.workspace = true
 # from any machine. See the `snapshots` test module in app.rs.
 egui_kittest = { version = "0.31", features = ["wgpu", "eframe"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
