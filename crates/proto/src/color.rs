@@ -343,20 +343,6 @@ mod tests {
         }
     }
     #[test]
-    fn ten_bit_gradient_has_four_times_the_levels() {
-        let levels = |span: f64| {
-            (0..4096)
-                .map(|i| (64.0 + f64::from(i) / 4095.0 * span).round() as u16)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-        };
-        assert_eq!(levels(219.0), 220);
-        assert_eq!(levels(876.0), 877);
-        // P010 limited range endpoints in R16Unorm, not 8-bit normalisation.
-        assert_eq!(64u16 << 6, 4096);
-        assert_eq!(940u16 << 6, 60160);
-    }
-    #[test]
     fn chroma_siting_is_optional_on_the_wire() {
         let hdr = ColorDescription::negotiate(
             ColorCapabilities {

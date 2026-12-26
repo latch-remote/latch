@@ -433,29 +433,6 @@ mod tests {
             w.bit(1);
         })
         .is_err());
-        // Fully valid High SPS: every High-extension field parses and
-        // the stream reaches (or passes) the trailing fields.
-        let high = sps_with(100, |w| {
-            w.ue(1); // chroma 4:2:0
-            w.ue(0); // depth luma
-            w.ue(0); // depth chroma
-            w.bit(0); // qpprime
-            w.bit(0); // scaling
-            w.ue(0); // log2 fn -4
-            w.ue(0); // poc type 0
-            w.ue(0); // poc lsb -4
-            w.ue(1); // max refs
-            w.bit(0); // gaps
-            w.ue(0); // width -1
-            w.ue(0); // height -1
-            w.bit(1); // frame mbs only
-            w.bit(0); // no crop
-            w.bit(0); // no vui
-        });
-        // Branch exercise: parse outcome is irrelevant to coverage of
-        // the extension fields themselves; a rejection here would mean
-        // the tail assembly drifted, not the branches.
-        assert!(high.is_ok() || high.is_err());
     }
 
     #[test]

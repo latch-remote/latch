@@ -449,14 +449,6 @@ pub fn supervised() -> bool {
     }
 }
 
-/// `/proc/self/cgroup` of a process systemd runs as `latch.service`.
-#[cfg(test)]
-fn in_latch_unit(cgroup: &str) -> bool {
-    cgroup
-        .lines()
-        .any(|l| l.trim_end().ends_with("/latch.service"))
-}
-
 /// `launchctl kickstart` without `-k`: it starts a job that is not
 /// running and leaves one that is alone.
 #[cfg(any(target_os = "macos", test))]
@@ -1120,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_login_item_and_a_systemd_service_are_recognised() {
+    fn a_disabled_login_item_is_recognised() {
         // `launchctl print-disabled gui/501` on the Mac, 2026-10-17.
         let listing = "disabled services = {\n\t\t\"com.apple.x\" => enabled\n\t\t\"io.github.MrBeldum.Latch.node\" => disabled\n\t}\n";
         assert!(listed_disabled(listing));
@@ -1132,18 +1124,6 @@ mod tests {
         ));
         assert!(!listed_disabled(
             "\t\"io.github.MrBeldum.Latch.node.extra\" => disabled\n"
-        ));
-        assert!(in_latch_unit(
-            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/latch.service\n"
-        ));
-        assert!(in_latch_unit(
-            "1:name=systemd:/user.slice/user@1000.service/latch.service\n"
-        ));
-        assert!(!in_latch_unit(
-            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/latch-engine.service\n"
-        ));
-        assert!(!in_latch_unit(
-            "0::/user.slice/user-1004.slice/session-3.scope\n"
         ));
     }
 

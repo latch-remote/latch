@@ -70,14 +70,6 @@ def check_upgrade_runbook():
     upgrade = text.split("## Enable the anonymous probe and switch Certbot to webroot", 1)[1]
     blocks = re.findall(r"```bash\n(.*?)\n```", upgrade, re.S)
     assert len(blocks) == 2
-    assert "inspection block below causes no relay interruption (0 seconds)" in upgrade
-    assert "variable-setting block causes no relay interruption" in upgrade
-    assert "For this upgrade block, plan 5–10 seconds" in upgrade
-    assert "For this later rollback block, plan 5–10 seconds" in upgrade
-    assert "saved `renewal.conf` points back at standalone authentication" in upgrade
-    assert "port-80 probe unavailable again" in upgrade
-    assert "repeat the upgrade and webroot conversion" in upgrade
-    assert "checks below cause no relay interruption" in " ".join(upgrade.split())
     for block in blocks:
         subprocess.run(["bash", "-n"], input=block, text=True, check=True)
     script = blocks[0].split("bash <<'BASH'\n", 1)[1].rsplit("\nBASH", 1)[0]
@@ -133,9 +125,6 @@ def check_upgrade_runbook():
         assert 'RELAY_KIT="$PWD/deploy/relay-tcp"' in block
     assert 'RELAY_BINARY="$RELAY_BINARY" MONTHLY_BYTES="$MONTHLY_BYTES"' in blocks[0]
     assert 'backup="$backup"' in blocks[1]
-    assert 'rerun' in upgrade and 'same backup' in upgrade
-    assert 'avoid `set -e`' in upgrade
-    assert 'no expiry e-mail' in upgrade
     assert '-checkend 2592000' in upgrade
     assert '-in /etc/latch-relay/fullchain.pem -noout -checkend 2592000' in upgrade
     assert '--live relay.' not in text

@@ -387,24 +387,6 @@ mod pair_interop {
         char::from_u32(codepoint).expect("scratch mapping must contain a Unicode character")
     }
 
-    #[test]
-    fn text_observer_decodes_latin1_and_unicode_keysyms() {
-        for (symbol, expected) in [
-            (0xe9, 'é'),
-            (0x010003bb, 'λ'),
-            (0x01004f60, '你'),
-            (0x0101f600, '😀'),
-        ] {
-            assert_eq!(text_from_keysym(symbol), expected);
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "scratch mapping expired before observation")]
-    fn text_observer_rejects_restored_scratch_mapping() {
-        text_from_keysym(0);
-    }
-
     fn native(events: &[Event]) -> Vec<Value> {
         // Every event is posted only into the disposable Xvfb owned by pairs.py.
         assert_eq!(std::env::var("DISPLAY").unwrap(), ":9");

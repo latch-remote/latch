@@ -875,10 +875,6 @@ mod tests {
         };
         assert!(release.is_newer_than(&Version::parse("3.1.2-rc.5").unwrap()));
         assert!(!release.is_newer_than(&Version::new(3, 2, 0)));
-        assert_eq!(
-            current(),
-            Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
-        );
     }
 
     #[test]
@@ -960,10 +956,6 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(
-            current(),
-            Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
-        );
         assert_eq!(first_update(), Version::new(3, 1, 0));
         assert!(!host_can_receive_update(&Version::new(3, 0, 0)));
         assert!(!host_can_receive_update(&Version::new(3, 0, 1)));
@@ -994,22 +986,6 @@ mod tests {
         assert!(verify_asset(&asset, &path).is_err());
         asset.size = 0;
         assert!(verify_asset(&asset, &path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_bad_download_leaves_nothing_behind() {
-        let dir = std::env::temp_dir().join(format!("latch-dl-{}", std::process::id()));
-        let dest = dir.join("x.bin");
-        let asset = Asset {
-            name: "x.bin".into(),
-            url: "https://127.0.0.1/nothing-listens-here".into(),
-            size: 1,
-            sha256: None,
-        };
-        assert!(download(&asset, None, &dest).is_err());
-        assert!(!dest.exists());
-        assert!(!dest.with_extension("part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

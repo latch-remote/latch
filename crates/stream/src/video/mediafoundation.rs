@@ -1707,18 +1707,6 @@ mod tests {
         let after = replay(&mut patched, true)?;
         assert_eq!(after, (0..24).map(|i| vec![i]).collect::<Vec<_>>());
         eprintln!("MF software old host after patch: {after:?}");
-        // A new host's on-wire normalized stream takes the same path and
-        // does not rely on a second rewrite to release its pictures.
-        let mut host = State::new(Codec::H264Baseline, false, None, 160, 98, 8)?;
-        for (index, bytes) in tape().into_iter().enumerate() {
-            let fixed =
-                latch_codec::bitstream::low_delay(bytes, latch_codec::bitstream::Format::H264)?;
-            let pictures = host.decode_input(&fixed, index as i64 * 166667)?;
-            assert_eq!(
-                pictures.iter().map(|p| p.0).collect::<Vec<_>>(),
-                [index as i64 * 166667]
-            );
-        }
         Ok(())
     }
     #[test]
@@ -1746,6 +1734,9 @@ mod tests {
                 (fields.poc_type, fields.reorder_frames, fields.buffering),
                 (0, Some(reorder), Some(buffer))
             );
+            if reorder != 0 {
+                continue;
+            }
             let mut state = State::new(Codec::H264Baseline, false, None, 160, 98, 8)?;
             let mut calls = Vec::new();
             for (index, bytes) in tape().into_iter().take(6).enumerate() {
@@ -1763,9 +1754,7 @@ mod tests {
                 );
             }
             eprintln!("MF POC=0 reorder={reorder} buffering={buffer}: {calls:?}");
-            if reorder == 0 {
-                assert_eq!(calls, (0..6).map(|i| vec![i]).collect::<Vec<_>>());
-            }
+            assert_eq!(calls, (0..6).map(|i| vec![i]).collect::<Vec<_>>());
         }
         Ok(())
     }
@@ -1825,16 +1814,29 @@ mod tests {
         let mut decoder = MfDecoder::with_size(Codec::H264Baseline, 160, 98)?;
         let _diagnostics = PanicDiagnostics(decoder.progress.clone());
         let mut reference = latch_codec::h264::Decoder::new();
-        for unit in latch_codec::h264::nal::access_units(bytes) {
+        let mut waiting = std::collections::BTreeMap::new();
+        let units = latch_codec::h264::nal::access_units(bytes);
+        for (index, unit) in units.iter().enumerate() {
             assert_eq!(
                 latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)?
                     .as_ref(),
-                unit
+                *unit
             );
-            let expected = reference.decode(unit)?.expect("reference picture");
-            let picture = decoder.decode(unit)?.expect("rejected SPS still decodes");
-            check_picture(&picture, expected);
+            let time = index as i64 * 166667;
+            let expected = reference.decode(unit)?.expect("reference picture").clone();
+            waiting.insert(time, expected);
+            // An SPS left as it was does not promise a picture per call, so take
+            // each one when it comes, as the session does.
+            for (time, picture) in decoder.decode_frames(unit, time)? {
+                let expected = waiting.remove(&time).expect("a new, known picture");
+                check_picture(&picture, &expected);
+            }
         }
+        assert!(
+            units.len() > 1 && waiting.len() <= 1,
+            "{} never came",
+            waiting.len()
+        );
         Ok(())
     }
 

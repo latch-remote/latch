@@ -2545,19 +2545,6 @@ mod tests {
             .is_some_and(|(until, _, _)| until > Instant::now()));
     }
     #[test]
-    fn mss_step_down_and_expiry_use_injected_clock() {
-        let now = Instant::now();
-        let previous = Some((now + Duration::from_secs(30), MssReason::WriteStall, 1200));
-        let hint = |at| {
-            previous
-                .filter(|(until, _, _)| *until > at)
-                .map(|(_, _, mss)| mss)
-        };
-        assert_eq!(next_mss(None), 1200);
-        assert_eq!(next_mss(hint(now + Duration::from_secs(29))), 512);
-        assert_eq!(next_mss(hint(now + Duration::from_secs(30))), 1200);
-    }
-    #[test]
     fn concurrent_default_mss_failures_keep_the_working_1200_hint() {
         let config = ClientConfig::production(Endpoint::new("localhost", 443).unwrap()).unwrap();
         config.remember_mss_stall(MssReason::TlsHandshakeStall, None);

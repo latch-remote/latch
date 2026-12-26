@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 
 // Keep both sockets alive on success. Hyper-V excluded ranges can return
 // PermissionDenied for a port the other protocol was free to take.
-pub(super) fn retry_bind<T>(mut bind: impl FnMut(u16) -> anyhow::Result<T>) -> T {
+pub fn retry_bind<T>(mut bind: impl FnMut(u16) -> anyhow::Result<T>) -> T {
     const ATTEMPTS: usize = 50;
     let mut last_error = None;
     for attempt in 0..ATTEMPTS {

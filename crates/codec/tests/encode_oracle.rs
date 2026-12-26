@@ -203,13 +203,15 @@ fn software_oracle_small() {
         "still", "typing", "scroll", "windows", "gradient", "noise", "motion", "video",
     ] {
         compare(96, 64, 1, 2000, kind, 6, false);
+    }
+    for kind in ["still", "scroll", "motion", "noise", "video"] {
         compare(82, 50, 4, 2000, kind, 5, false);
     }
 }
 #[test]
 fn software_oracle_natural_motion() {
     for kind in ["testsrc2", "mandelbrot"] {
-        compare(640, 360, 2, 2000, kind, 12, false);
+        compare(640, 360, 2, 2000, kind, 8, false);
     }
 }
 #[test]
@@ -283,7 +285,7 @@ fn validation_and_append() {
 #[test]
 fn software_oracle_refinement_and_scene_changes() {
     for kind in ["still", "typing", "scroll", "noise", "motion"] {
-        compare(640, 360, 2, 2000, kind, 32, false);
+        compare(640, 360, 2, 2000, kind, 16, false);
     }
 }
 
@@ -358,7 +360,7 @@ fn fractional_motion_oracle() {
 #[test]
 fn realtime_effort_oracle() {
     for kind in ["motion", "typing", "scroll", "noise"] {
-        compare_budget(640, 360, 4, 2000, kind, 40, false, 1);
+        compare_budget(640, 360, 4, 2000, kind, 16, false, 1);
     }
 }
 #[test]

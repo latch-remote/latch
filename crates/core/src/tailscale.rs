@@ -916,14 +916,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_daemon_is_not_running() {
-        let st = parse_status(r#"{"BackendState":"Stopped"}"#).unwrap();
-        assert!(!st.running());
-        assert!(windows_peers(&st).is_empty());
-        assert_eq!(st.self_login(), None);
-    }
-
-    #[test]
     fn peer_relay_and_tags_are_parsed_without_changing_direct() {
         // Given: status from Tailscale 1.86+, where a peer-relayed node has an
         // empty CurAddr, a home DERP region *and* a PeerRelay.

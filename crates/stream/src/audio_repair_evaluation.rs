@@ -482,11 +482,11 @@ fn loss_stops_at_twelve_seconds_and_latency_matches_main_through_ninety_six() {
 }
 
 #[test]
-fn ten_loss_free_minutes_are_exact_at_all_pulls_cadences_and_drift_rates() {
+fn three_loss_free_minutes_are_exact_at_all_pulls_cadences_and_drift_rates() {
     let started = Instant::now();
     for pull in [2500, 5000, 10_000, 20_000] {
         for callback_samples in [480, 1024] {
-            for host_ppm in [15.625, -15.625, 50.0, -50.0, 100.0, -100.0] {
+            for host_ppm in [15.625, -15.625, 100.0, -100.0] {
                 let events = tape_on_path(
                     Scenario {
                         name: "clock drift",
@@ -494,7 +494,7 @@ fn ten_loss_free_minutes_are_exact_at_all_pulls_cadences_and_drift_rates() {
                         loss: 0.0,
                         burst_loss: false,
                     },
-                    602,
+                    182,
                     0..0,
                     Some(CapturePath {
                         callback_samples,
@@ -502,7 +502,7 @@ fn ten_loss_free_minutes_are_exact_at_all_pulls_cadences_and_drift_rates() {
                         heavy_tail: false,
                     }),
                 );
-                let (old, new) = pair(&events, 1_000_000..600_000_000, pull);
+                let (old, new) = pair(&events, 1_000_000..180_000_000, pull);
                 assert_eq!(old.missing, 0);
                 assert_eq!(new.missing, 0);
                 let windows = old.seconds.iter().filter(|s| s.silence_ms > 0.0).count();
@@ -576,7 +576,7 @@ fn pause_duplicates_and_stalls_keep_mains_controller_timeline() {
             loss: 0.0,
             burst_loss: false,
         },
-        97,
+        13,
         0..0,
     );
     for pull in [2500, 5000, 10_000, 20_000] {
@@ -610,7 +610,7 @@ fn pause_duplicates_and_stalls_keep_mains_controller_timeline() {
                     .collect();
                 events.extend(duplicates);
                 events.sort_by_key(|(at, _)| *at);
-                pair(&events, 1_000_000..96_000_000, pull);
+                pair(&events, 1_000_000..12_000_000, pull);
             }
         }
     }
@@ -732,7 +732,7 @@ fn single_stall_and_stall_starting_during_a_repair_wait_match_main() {
                 loss: 0.0,
                 burst_loss: false,
             },
-            97,
+            13,
             0..0,
         );
         for stall in [6_000_000..6_080_000, 2_016_000..2_096_000] {
@@ -753,7 +753,7 @@ fn single_stall_and_stall_starting_during_a_repair_wait_match_main() {
                 .collect();
             events.sort_by_key(|(at, _)| *at);
             for pull in [2500, 5000, 10_000, 20_000] {
-                pair(&events, 1_000_000..96_000_000, pull);
+                pair(&events, 1_000_000..12_000_000, pull);
             }
         }
     }

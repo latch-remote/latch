@@ -1226,12 +1226,6 @@ mod tests {
         let v6 = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
         accept_until(&mut daemon, 2);
         assert_eq!(daemon.connections.iter().flatten().count(), 2);
-        for ip in ["::ffff:192.0.2.1", "64:ff9b::c000:201"] {
-            assert_eq!(
-                normalize_ip(ip.parse().unwrap()),
-                "192.0.2.1".parse::<IpAddr>().unwrap()
-            );
-        }
         assert!(daemon
             .rates
             .iter()

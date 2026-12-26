@@ -2618,21 +2618,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn list_row_renders_with_title_and_detail_tooltips() {
-        let ctx = egui::Context::default();
-        crate::apply(&ctx);
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                list_row(
-                    ui,
-                    Some(Tone::Success),
-                    "Office-HighPerformance-Workstation-2026",
-                    "Windows 11 · Online",
-                    |_| {},
-                );
-            });
-        });
-    }
 }

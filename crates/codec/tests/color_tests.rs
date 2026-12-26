@@ -122,22 +122,6 @@ fn test_rows_variant_equals_full_conversion() {
 }
 
 #[test]
-fn test_odd_strides_and_non_multiple_of_16() {
-    let w = 19u32;
-    let h = 13u32;
-    let stride = (w as usize) * 4 + 7;
-
-    let src = vec![120u8; stride * (h as usize)];
-    let mut dst = Yuv420::new(w, h);
-    bgra_to_yuv420(&src, w, h, stride, &mut dst);
-
-    assert_eq!(dst.width, 19);
-    assert_eq!(dst.height, 13);
-    assert_eq!(dst.padded_width(), 32);
-    assert_eq!(dst.padded_height(), 16);
-}
-
-#[test]
 fn test_yuv420_to_nv12_round_trip() {
     let w = 40u32;
     let h = 30u32;

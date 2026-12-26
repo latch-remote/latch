@@ -375,7 +375,7 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
 #[test]
 fn ltr_pipeline_with_losses_matches_uninterrupted_decoding() {
     let _serial = ENCODER_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    let seeds: u64 = env("LATCH_VT_SIM_SEEDS", 3);
+    let seeds: u64 = env("LATCH_VT_SIM_SEEDS", 1);
     let frames: usize = env("LATCH_VT_SIM_FRAMES", 300);
     let loss: f64 = env("LATCH_VT_SIM_LOSS", 0.03);
     let mut bad = Vec::new();

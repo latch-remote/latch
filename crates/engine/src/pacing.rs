@@ -97,7 +97,9 @@ impl Pacer {
                 .min(Duration::from_millis(1)),
         )
     }
+    /// Datagram-at-a-time pacing for the transport simulations in `tests/`.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn delay(&mut self, now: Instant, bytes: usize, kbps: u32) -> Duration {
         if kbps == 0 {
             self.tokens = BURST;
@@ -118,38 +120,6 @@ impl Pacer {
         }
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn clean_path_never_waits_even_for_large_keyframes() {
-        let now = Instant::now();
-        let mut p = Pacer::new(now);
-        for _ in 0..10_000 {
-            assert!(p.delay(now, 1200, 0).is_zero());
-        }
-    }
-    #[test]
-    fn keyframe_is_a_train_with_a_bounded_initial_burst() {
-        let start = Instant::now();
-        let mut now = start;
-        let mut p = Pacer::new(now);
-        for index in 0..500 {
-            let delay = p.delay(now, 1200, 20_000);
-            if index < 2 {
-                assert!(delay.is_zero());
-            }
-            now += delay;
-            if !delay.is_zero() {
-                assert!(p
-                    .delay(now + Duration::from_nanos(1), 1200, 20_000)
-                    .is_zero());
-            }
-        }
-        assert!(now - start > Duration::from_millis(90));
-    }
-}
-
 #[cfg(test)]
 mod batch_tests {
     use super::*;

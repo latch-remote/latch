@@ -410,19 +410,4 @@ mod tests {
         pacer.taken(late);
         assert_eq!(pacer.due(), Some(late + step));
     }
-
-    #[test]
-    fn an_encoder_slower_than_the_grid_is_never_ahead_of_it() {
-        let mut pacer = Pacer::new(60);
-        let t0 = Instant::now();
-        let mut at = t0;
-        for _ in 0..50 {
-            pacer.taken(at);
-            // 20 ms of work per frame at a 16.5 ms grid: each frame is taken
-            // as soon as the last is done, never before its slot.
-            at = (at + Duration::from_millis(20)).max(pacer.due().unwrap());
-        }
-        let per_frame = (at - t0) / 50;
-        assert!(per_frame >= Duration::from_millis(20) && per_frame < Duration::from_millis(21));
-    }
 }

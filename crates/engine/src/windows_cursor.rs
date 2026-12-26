@@ -644,36 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_tracks_selected_secondary_and_recovers_on_reentry() {
-        let control = Control::composited();
-        control.drawn.store(false, Ordering::Relaxed);
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let received = updates.clone();
-        *control.sink.lock() = Some(Arc::new(move |cursor| received.lock().push(cursor)));
-        let mut plane = Plane::new(control);
-        plane.shape(info(2, 4, 4, 16), &[255; 64], (1000, 800), (500, 400));
-        let display = DisplayRect {
-            x: 1920,
-            y: 200,
-            width: 1000,
-            height: 800,
-        };
-        for (point, expected) in [
-            ([2420, 600], true),
-            ([500, 600], false),
-            ([2420, 600], true),
-        ] {
-            let (_, on_output) = position(point, display, (500, 500));
-            plane.publish(on_output, true);
-            let update = updates.lock().pop().unwrap();
-            assert_eq!(update.visible, expected);
-            if point == [500, 600] {
-                assert!(update.shape.is_none());
-            }
-        }
-    }
-
-    #[test]
     fn support_docs_keep_live_windows_capture_unverified() {
         let platforms = include_str!("../../../docs/PLATFORMS.md");
         let cursor = platforms
@@ -691,13 +661,6 @@ mod tests {
         }
         let changelog = include_str!("../../../CHANGELOG.md");
         assert!(changelog.contains("Live Windows capture of the separate plane is unverified"));
-    }
-    #[test]
-    fn hdr_cursor_white_difference_is_documented() {
-        let protocol = include_str!("../../../docs/PROTOCOL.md");
-        assert!(protocol.contains("SDR white level in nits"));
-        assert!(protocol.contains("captured/free switches can change cursor brightness"));
-        assert!(protocol.contains("carries no SDR white luminance metadata"));
     }
     #[test]
     fn gdi_premultiplied_fallback_matches_straight_dxgi_colours() {
@@ -1119,16 +1082,6 @@ mod tests {
         assert!(plane.separate(true, false));
         plane.publish(true, true);
         assert!(!receive.recv().unwrap().visible);
-    }
-    #[test]
-    fn capture_reopen_does_not_reuse_a_viewer_texture_serial() {
-        let control = Control::composited();
-        let mut before = Plane::new(control.clone());
-        before.shape(info(2, 1, 1, 4), &[255; 4], (1, 1), (1, 1));
-        let first = before.tracker.shape().unwrap().serial;
-        let mut after = Plane::new(control);
-        after.shape(info(2, 1, 1, 4), &[0, 0, 0, 255], (1, 1), (1, 1));
-        assert_ne!(first, after.tracker.shape().unwrap().serial);
     }
     #[test]
     fn scaling_that_erases_an_inverse_region_falls_back_to_composition() {

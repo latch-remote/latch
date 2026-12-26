@@ -268,6 +268,7 @@ mod tests {
         let mut r = report(true, true, 255, false);
         r["advanced_color"]["displays"][0]["mode"] = "HDR".into();
         r["advanced_color"]["displays"][0]["hdr_on"] = Value::Bool(true);
+        r["advanced_color"]["displays"][0]["supported"] = Value::Bool(false);
         let h = verdict(&r);
         assert!(h.hdr_is_on, "{}", h.message);
         assert_eq!(h.mode, "HDR");
