@@ -698,6 +698,18 @@ fn pair_gamepad_record() {
     session.stop();
 }
 
+/// Queue scripted frames from the decode thread itself, with the budget of a
+/// 30 fps stream. Stamped before the thread starts, they can outlive the queue's
+/// age limit on a busy machine and be dropped before the first decode.
+fn queue_fresh(inner: &Inner, frames: Vec<InFrame>) {
+    inner.stats.lock().frame_budget_ms = 1000.0 / 30.0;
+    let now = Instant::now();
+    let mut queue = inner.queue.lock();
+    queue
+        .frames
+        .extend(frames.into_iter().map(|frame| (frame, now)));
+}
+
 #[test]
 fn buffered_decoder_retains_every_output_identity_and_reports_delay() {
     struct Buffered(Vec<(i64, u8)>);
@@ -754,22 +766,20 @@ fn buffered_decoder_retains_every_output_identity_and_reports_delay() {
         }),
     );
     inner.pair_probe = Some(probe.clone());
-    for identity in 0..3 {
-        inner.queue.lock().frames.push_back((
-            InFrame {
-                frame: identity,
-                data: vec![24 + identity as u8 * 8],
-                keyframe: true,
-                recovery: false,
-                host_delay: identity as u16 * 10,
-                assembly: Duration::from_micros(identity as u64 * 100),
-            },
-            Instant::now(),
-        ));
-    }
+    let frames = (0..3)
+        .map(|identity| InFrame {
+            frame: identity,
+            data: vec![24 + identity as u8 * 8],
+            keyframe: true,
+            recovery: false,
+            host_delay: identity as u16 * 10,
+            assembly: Duration::from_micros(identity as u64 * 100),
+        })
+        .collect();
     let inner = Arc::new(inner);
     let thread_inner = inner.clone();
     let worker = std::thread::spawn(move || {
+        queue_fresh(&thread_inner, frames);
         decode(
             &thread_inner,
             Box::new(Buffered(Vec::new())),
@@ -888,27 +898,25 @@ fn check_decoder_retirement(
         }),
     );
     inner.pair_probe = Some(probe.clone());
-    for identity in 0..steps.len() as u32 {
-        inner.queue.lock().frames.push_back((
-            InFrame {
-                frame: identity,
-                data: vec![32],
-                keyframe: identity == 0
-                    || matches!(steps[identity as usize], DecoderStep::Reset)
-                    || matches!(
-                        steps[identity.saturating_sub(1) as usize],
-                        DecoderStep::Error
-                    ),
-                recovery: false,
-                host_delay: 0,
-                assembly: Duration::ZERO,
-            },
-            Instant::now(),
-        ));
-    }
+    let frames = (0..steps.len() as u32)
+        .map(|identity| InFrame {
+            frame: identity,
+            data: vec![32],
+            keyframe: identity == 0
+                || matches!(steps[identity as usize], DecoderStep::Reset)
+                || matches!(
+                    steps[identity.saturating_sub(1) as usize],
+                    DecoderStep::Error
+                ),
+            recovery: false,
+            host_delay: 0,
+            assembly: Duration::ZERO,
+        })
+        .collect();
     let inner = Arc::new(inner);
     let worker_inner = inner.clone();
     let worker = std::thread::spawn(move || {
+        queue_fresh(&worker_inner, frames);
         decode(
             &worker_inner,
             Box::new(Scripted {

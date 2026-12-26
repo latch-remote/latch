@@ -468,7 +468,9 @@ restarted. A consumed previous link identifies the failed release when the
 journal still says Swapping. Missing pre-swap proof is classified conservatively
 as a recovery failure. Recovery retains its staging evidence when its terminal
 outcome cannot be persisted. A service already running the original inode
-continues serving during a persistent journal-write failure. Recovery handles
+continues serving during a persistent journal-write failure. It retries once a
+minute until the outcome is recorded, because updates are refused while the
+journal reads as unfinished. Recovery handles
 Restoring with either executable inode and queues a service restart for
 interrupted swap/restore states. The original inode and its verified previous
 link prove a pre-rename interruption is eligible for retry. CI covers recovery

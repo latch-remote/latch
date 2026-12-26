@@ -2178,6 +2178,7 @@ dependencies = [
  "latch-proto",
  "latch-stream",
  "latch-ui",
+ "libc",
  "parking_lot",
  "rand",
  "semver",
