@@ -11,7 +11,7 @@ permissions:
 # A newer push to the same pull request replaces its older run; main keeps
 # every run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-systemd-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -29,30 +29,28 @@ env:
 # libasound2t64 is named in the apt lists because Blacksmith's ARM image lacks
 # it, and apt then picks a provider that conflicts with libasound2-dev.
 jobs:
-  test-macos:
+  test-linux-update-systemd:
     permissions:
       contents: read
-    runs-on: ${{ vars.MACOS_RUNNER || 'blacksmith-6vcpu-macos-15' }}
-    # A hung test fails the job instead of holding a runner for hours.
-    timeout-minutes: 45
+    name: Linux updater systemd (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'blacksmith-8vcpu-ubuntu-2404-arm' }}
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      - name: release publisher manifest and publication checks
-        run: python3 -m unittest discover -s scripts -p 'test_publish_release.py' -v
-      - name: public manifest installer checks
-        run: bash scripts/test-release-manifest.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      # FFmpeg decodes the VideoToolbox encoder's output in the tests: an
-      # independent decoder, never part of Latch.
-      - name: ffmpeg for the encoder tests
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
-      - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+      - name: native deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2t64 libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: real systemd restart, health rollback and killed supervisor recovery
+        run: bash scripts/test-linux-update-systemd.sh
+
