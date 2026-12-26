@@ -19,6 +19,9 @@ if [[ $unit_state != not-found ]]; then
   exit 1
 fi
 export LATCH_REQUIRE_SYSTEMD_TEST=1
+# A shared development machine keeps some cores free. A CI runner has none to spare.
+jobs=4
+if [[ ${CI:-} == true ]]; then jobs=$(nproc); fi
 log=$(mktemp)
 build_log=$(mktemp)
 smoke_dir=$(mktemp -d)
@@ -43,7 +46,7 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-cargo test --locked -p latch-host --lib -j 4 update::linux::tests::linux_systemd_update_survives_restart_rolls_back_and_recovers -- --ignored --exact --nocapture 2>&1 | tee "$log"
+cargo test --locked -p latch-host --lib -j "$jobs" update::linux::tests::linux_systemd_update_survives_restart_rolls_back_and_recovers -- --ignored --exact --nocapture 2>&1 | tee "$log"
 python3 - "$log" <<'PY'
 from pathlib import Path
 import re
@@ -62,7 +65,7 @@ PY
 
 # Also start the production executable under the same user manager. This is a
 # startup/status smoke check with isolated settings and no desktop session.
-cargo build --locked -p latch-host --bin latch-host -j 4 --message-format=json > "$build_log"
+cargo build --locked -p latch-host --bin latch-host -j "$jobs" --message-format=json > "$build_log"
 real_exe=$(python3 - "$build_log" <<'PYBUILD'
 import json
 import sys
