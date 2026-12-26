@@ -27,16 +27,31 @@ filter = 'binary(carrier_throughput)'
 threads-required = "num-test-threads"
 priority = 100
 
-# The longest tests set the length of the run, so they start early.
+# macOS decodes video in one system-wide service. This test hangs that
+# service on purpose for a minute, which stalls every other decoder on the
+# machine, so it runs alone, after everything else.
 [[profile.default.overrides]]
-filter = 'test(=flapping_udp_bounds_switches_and_preserves_a_held_key) | test(/^recovered_udp_switches_back/) | test(/::ten_loss_free_minutes_are_exact/)'
-priority = 50
+platform = 'cfg(target_os = "macos")'
+filter = 'test(/::a_decode_that_never_returns_is_abandoned/)'
+threads-required = "num-test-threads"
+priority = -100
 
-# A Mac has one video encoder and decoder, and VideoToolbox reports a stall
-# when it waits too long for a core. So one of these at a time, with two cores.
+# Encodes and decodes flat out for minutes. Beside other streams it reports a
+# stalled decoder, or they do.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'test(/::ltr_pipeline_with_losses_matches_uninterrupted_decoding$/)'
+threads-required = "num-test-threads"
+priority = 90
+
+# The rest of the VideoToolbox tests, one at a time with two cores.
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
 filter = 'package(latch-engine) & test(/^mac::encoder::/) | package(latch-stream) & test(/videotoolbox/)'
 test-group = 'video-toolbox'
 threads-required = 2
+
+# The longest tests set the length of the run, so they start early.
+[[profile.default.overrides]]
+filter = 'test(/^(flapping_udp_bounds|udp_return_and_a_second_outage|recovered_udp_switches_back)/) | test(/::(ten|three)_loss_free_minutes_are_exact/)'
 priority = 50
