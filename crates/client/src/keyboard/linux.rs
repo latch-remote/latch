@@ -21,6 +21,42 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+/// How long after its first answer the server is asked again. A server that
+/// has just recovered needs a moment to unblock the thread holding the display
+/// lock.
+const CONFIRM_AFTER: Duration = Duration::from_millis(500);
+
+/// What separate connections to the server found while the display lock is stuck.
+#[derive(Default)]
+struct Probes {
+    answered: bool,
+    failures: u32,
+}
+impl Probes {
+    fn next_wait(&self) -> Duration {
+        if self.answered {
+            CONFIRM_AFTER
+        } else {
+            Duration::from_secs(2)
+        }
+    }
+
+    /// True once the server has answered twice in a row, which leaves this
+    /// process as the one that is stuck.
+    fn record(&mut self, responsive: bool) -> bool {
+        if responsive {
+            self.failures = 0;
+            return std::mem::replace(&mut self.answered, true);
+        }
+        self.answered = false;
+        self.failures += 1;
+        if self.failures == 2 {
+            tracing::warn!("X11 keyboard grab recovery is stuck and cannot open a separate connection to check the server; still trying");
+        }
+        false
+    }
+}
+
 struct Watchdog {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -162,11 +198,12 @@ fn start_watchdog(
                         let _ = done.send(());
                     });
                     let mut probe = None;
+                    let mut probes = Probes::default();
                     loop {
                         let wait = if probe.is_some() {
                             Duration::from_millis(100)
                         } else {
-                            Duration::from_secs(2)
+                            probes.next_wait()
                         };
                         match completed.recv_timeout(wait) {
                             Ok(()) => break,
@@ -198,7 +235,9 @@ fn start_watchdog(
                         match probe.as_ref().unwrap().try_recv() {
                             Ok(responsive) => {
                                 probe = None;
-                                if responsive && waiting_for_lock.load(Ordering::Acquire) {
+                                if probes.record(responsive)
+                                    && waiting_for_lock.load(Ordering::Acquire)
+                                {
                                     tracing::error!("X11 server answers a separate connection while keyboard grab recovery remains stuck on the display lock, aborting to release the keyboard");
                                     std::process::abort();
                                 }
@@ -388,10 +427,12 @@ mod tests {
                 if slow_server {
                     let _ = rx.recv_timeout(Duration::from_secs(3));
                     // A server-side stall has outlasted the abort deadline.
-                    // Release the lock and server, then wait for real recovery.
-                    (calls.XUnlockDisplay)(display);
+                    // The server answers the waiting probe before the thread
+                    // it blocked lets go of the lock, as in a real recovery.
                     (calls.XUngrabServer)(daemon);
                     (calls.XSync)(daemon, 0);
+                    thread::sleep(Duration::from_millis(200));
+                    (calls.XUnlockDisplay)(display);
                     let until = std::time::Instant::now() + Duration::from_secs(1);
                     let mut recovered = false;
                     while !watchdog.thread.as_ref().unwrap().is_finished()

@@ -27,6 +27,10 @@ GitHub release notes, so each version gets a heading of the form
   details. Tailscale's status cannot tell a briefly untrusted peer relay
   from DERP alone, so a PC seen on a peer relay in the last 90 seconds
   counts as one that dropped.
+- Accept Linux updates again after a full disk kept an interrupted update from
+  being recorded, without restarting the service first.
+- Stop the Linux viewer from closing itself when a stalled X server recovers
+  while the keyboard is captured.
 
 ## 6.1.1 (2026-11-16)
 
