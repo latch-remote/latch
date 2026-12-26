@@ -1,0 +1,42 @@
+# CI runs the suites with cargo-nextest: one process per test, as many at
+# once as there are cores. `cargo test` works as before and ignores this file.
+[profile.default]
+fail-fast = false
+# Report a slow test every minute and stop one that hangs after five.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[test-groups]
+video-toolbox = { max-threads = 1 }
+
+# These two failed now and then on small machines before they ran in parallel.
+# The first override that matches wins, so they come before their suite.
+[[profile.default.overrides]]
+filter = 'test(=udp_policer_selects_relay_and_a_relay_close_recovers_in_under_a_second) | test(=bursty_seventeen_percent_udp_loss_switches_without_reconnecting)'
+threads-required = 4
+
+# Real-time sessions: a host, a viewer, a relay and a gateway, with deadlines
+# of a few seconds. Two cores each keeps those deadlines honest.
+[[profile.default.overrides]]
+filter = 'binary(relay_runtime) | binary(loopback) | binary(lifecycle) | binary(impaired) | binary(recovery)'
+threads-required = 2
+
+# Measures throughput, so nothing may run beside it. First, because anywhere
+# else it leaves the machine idle until every running test has finished.
+[[profile.default.overrides]]
+filter = 'binary(carrier_throughput)'
+threads-required = "num-test-threads"
+priority = 100
+
+# The longest tests set the length of the run, so they start early.
+[[profile.default.overrides]]
+filter = 'test(=flapping_udp_bounds_switches_and_preserves_a_held_key) | test(/^recovered_udp_switches_back/) | test(/::ten_loss_free_minutes_are_exact/)'
+priority = 50
+
+# A Mac has one video encoder and decoder, and VideoToolbox reports a stall
+# when it waits too long for a core. So one of these at a time, with two cores.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(latch-engine) & test(/^mac::encoder::/) | package(latch-stream) & test(/videotoolbox/)'
+test-group = 'video-toolbox'
+threads-required = 2
+priority = 50
