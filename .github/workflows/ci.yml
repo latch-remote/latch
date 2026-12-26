@@ -286,11 +286,8 @@ jobs:
       # independent decoder, never part of Latch.
       - name: ffmpeg for the encoder tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
-        with:
-          tool: cargo-nextest@0.9.154
       - name: test
-        run: cargo nextest run --locked --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
 
   test-linux-update-systemd:
     permissions:

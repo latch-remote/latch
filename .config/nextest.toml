@@ -1,12 +1,11 @@
-# CI runs the suites with cargo-nextest: one process per test, as many at
-# once as there are cores. `cargo test` works as before and ignores this file.
+# CI runs the Linux and Windows suites with cargo-nextest: one process per
+# test, as many at once as there are cores. `cargo test` works as before and
+# ignores this file. macOS uses `cargo test`: its suites share one system-wide
+# video decoder, so running them side by side stalled it and saved no time.
 [profile.default]
 fail-fast = false
 # Report a slow test every minute and stop one that hangs after five.
 slow-timeout = { period = "60s", terminate-after = 5 }
-
-[test-groups]
-video-toolbox = { max-threads = 1 }
 
 # These two failed now and then on small machines before they ran in parallel.
 # The first override that matches wins, so they come before their suite.
@@ -26,30 +25,6 @@ threads-required = 2
 filter = 'binary(carrier_throughput)'
 threads-required = "num-test-threads"
 priority = 100
-
-# macOS decodes video in one system-wide service. This test hangs that
-# service on purpose for a minute, which stalls every other decoder on the
-# machine, so it runs alone, after everything else.
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = 'test(/::a_decode_that_never_returns_is_abandoned/)'
-threads-required = "num-test-threads"
-priority = -100
-
-# Encodes and decodes flat out for minutes. Beside other streams it reports a
-# stalled decoder, or they do.
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = 'test(/::ltr_pipeline_with_losses_matches_uninterrupted_decoding$/)'
-threads-required = "num-test-threads"
-priority = 90
-
-# The rest of the VideoToolbox tests, one at a time with two cores.
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = 'package(latch-engine) & test(/^mac::encoder::/) | package(latch-stream) & test(/videotoolbox/)'
-test-group = 'video-toolbox'
-threads-required = 2
 
 # The longest tests set the length of the run, so they start early. Not on
 # Windows: the first codec query after boot can take three seconds there, and
