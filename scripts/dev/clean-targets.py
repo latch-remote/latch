@@ -27,7 +27,8 @@ def worktrees():
 
 def profiles(target):
     """Cargo's profile folders: target/<profile> and target/<triple>/<profile>."""
-    if target.is_symlink() or not (target / "CACHEDIR.TAG").is_file():
+    # Not CACHEDIR.TAG: Cargo leaves it out if something else made target/ first.
+    if target.is_symlink():
         return
     for depth in ("*", "*/*"):
         for folder in target.glob(depth):
