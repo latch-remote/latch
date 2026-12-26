@@ -252,7 +252,7 @@ jobs:
   test-macos:
     permissions:
       contents: read
-    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'blacksmith-6vcpu-macos-15' }}
     # A hung test fails the job instead of holding a runner for hours.
     timeout-minutes: 45
     steps:

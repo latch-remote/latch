@@ -29,7 +29,7 @@ priority = 100
 
 # The longest tests set the length of the run, so they start early.
 [[profile.default.overrides]]
-filter = 'test(=flapping_udp_bounds_switches_and_preserves_a_held_key) | test(/^recovered_udp_switches_back/) | test(/::ten_loss_free_minutes_are_exact/)'
+filter = 'test(=udp_return_and_a_second_outage_preserve_a_held_key) | test(/^recovered_udp_switches_back/) | test(/::three_loss_free_minutes_are_exact/)'
 priority = 50
 
 # A Mac has one video encoder and decoder, and VideoToolbox reports a stall
