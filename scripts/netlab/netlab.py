@@ -706,8 +706,10 @@ add rule inet lab impairment iifname "viewer" drop''')
                     for left, right in zip(self.traffic, self.traffic[1:])), default=0)
                 result["policer_drops"] = drops
                 result["peak_offered_udp_mbps"] = offered_mbps
-                if drops <= 0 or offered_mbps <= 3:
-                    raise RuntimeError(f"3 Mbps UDP policer must drop real media offered above its rate, got {drops} drops, {offered_mbps:.2f} Mbps")
+                # Drops prove the offer exceeded the policer. The one-second peak
+                # does not: it depends on where the samples fall.
+                if drops < 50:
+                    raise RuntimeError(f"3 Mbps UDP policer must drop real media, got {drops} drops (peak {offered_mbps:.2f} Mbps)")
         result["failures"].sort()
 
     def close(self):

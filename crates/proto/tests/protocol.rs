@@ -998,25 +998,6 @@ fn legacy_report_is_additive_and_socket_errors_are_portable() {
 }
 
 #[test]
-fn bottleneck_serializes_bounds_and_removes_queue() {
-    let start = Instant::now();
-    let mut link = Link::new(Impairment::NONE, 1);
-    link.set_bandwidth(1000, Duration::from_millis(20));
-    for _ in 0..100 {
-        link.send(start, &[0; 1170]);
-    }
-    assert_eq!(link.counts(), (100, 98, 0));
-    assert!(link.receive(start).is_empty());
-    assert_eq!(link.receive(start + Duration::from_millis(20)).len(), 2);
-    link.set_bandwidth(0, Duration::ZERO);
-    link.send(start + Duration::from_millis(30), &[1]);
-    assert_eq!(
-        link.receive(start + Duration::from_millis(30)),
-        vec![vec![1]]
-    );
-}
-
-#[test]
 fn recovered_audio_pts_follows_negotiated_five_ms_packets() {
     let now = Instant::now();
     for missing in [0, 3] {

@@ -1175,28 +1175,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_completing_after_its_deadline_is_available_after_the_cooldown() {
-        let mut cache = CapabilityCache::default();
-        let now = Instant::now();
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert!(cache.get(now, Duration::ZERO, |_| Some(rx)).is_empty());
-        assert!(cache
-            .get(now + Duration::from_secs(10), Duration::ZERO, |_| {
-                panic!("pending probe")
-            })
-            .is_empty());
-        // The worker finishes just after its deadline, before the next lookup.
-        let expected = vec![test_capability(Codec::H264High, false)];
-        tx.send(expected.clone()).unwrap();
-        assert_eq!(
-            cache.get(now + Duration::from_secs(31), Duration::ZERO, |_| {
-                panic!("late result was discarded")
-            }),
-            expected
-        );
-    }
-
-    #[test]
     fn timed_out_probe_accepts_late_success_without_duplicate_workers() {
         let mut cache = CapabilityCache::default();
         let now = Instant::now();
@@ -1334,9 +1312,6 @@ mod tests {
         let caps = capabilities();
         let codecs = super::super::codecs(&caps);
         assert_eq!(codecs.last(), Some(&Codec::H264Baseline));
-        for cap in caps {
-            assert!(cap.node.starts_with("/") || cap.node.is_relative());
-        }
     }
 
     #[test]

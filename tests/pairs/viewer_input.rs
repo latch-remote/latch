@@ -287,8 +287,9 @@ fn pair_input_record() {
             vec![Event::Paste(text.into())],
             Modifiers::NONE,
         );
+        // The sender may first wait 1.2 s for the host's own copy.
         let clipboard = receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .expect("Event::Paste did not reach the clipboard sender");
         assert_eq!(clipboard.text, text, "paste encoding/line endings");
         format::write(

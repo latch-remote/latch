@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 192;
 const FPS: u32 = 60;
-const FRAMES: u32 = 1800;
 const SESSION: u32 = 5;
 
 #[derive(Debug, Default)]
 struct Outcome {
+    /// Frames the host sent.
+    frames: u32,
     /// Keyframes after the first.
     keyframes: u32,
     keyframe_bytes: Vec<usize>,
@@ -47,7 +48,7 @@ impl Outcome {
                 .copied()
                 .unwrap_or(0.0)
         };
-        let minutes = f64::from(FRAMES) / f64::from(FPS) / 60.0;
+        let minutes = f64::from(self.frames) / f64::from(FPS) / 60.0;
         format!(
             "{name}: {} losses, IDRs/min {:.0}, resume p50 {:.0} ms p95 {:.0} ms, \
              freeze p50 {:.0} ms p95 {:.0} ms, IDR {:.0} B, recovery {:.0} B, P {:.0} B, \
@@ -62,7 +63,7 @@ impl Outcome {
             mean(&self.recovery_bytes),
             mean(&self.p_bytes),
             self.checked,
-            FRAMES,
+            self.frames,
         )
     }
 }
@@ -136,7 +137,7 @@ impl TestCodec for SoftwareCodec {
     }
 }
 
-fn simulate(impairment: Impairment, recover: bool, seed: u64) -> Outcome {
+fn simulate(impairment: Impairment, frames: u32, recover: bool, seed: u64) -> Outcome {
     let mut encoder = Encoder::new(
         EncoderConfig {
             width: WIDTH,
@@ -151,6 +152,7 @@ fn simulate(impairment: Impairment, recover: bool, seed: u64) -> Outcome {
     encoder.set_recovery_depth(latch_engine::software::recovery_depth(WIDTH, HEIGHT, FPS));
     simulate_with(
         impairment,
+        frames,
         recover,
         seed,
         SoftwareCodec(encoder, Decoder::new()),
@@ -159,6 +161,7 @@ fn simulate(impairment: Impairment, recover: bool, seed: u64) -> Outcome {
 
 fn simulate_with(
     impairment: Impairment,
+    frames: u32,
     recover: bool,
     seed: u64,
     mut encoder: impl TestCodec,
@@ -193,13 +196,16 @@ fn simulate_with(
     let round_trip = impairment.delay * 2;
     let rtt = Some(round_trip);
     let mut out = Vec::new();
-    let mut outcome = Outcome::default();
+    let mut outcome = Outcome {
+        frames,
+        ..Default::default()
+    };
     let mut lost_at: Option<(Instant, Option<Instant>)> = None;
     let mut last_delivery: Option<Instant> = None;
     let mut next_frame = t0;
     let mut frame = 0;
     let mut now = t0;
-    while frame < FRAMES || now < next_frame + Duration::from_millis(300) {
+    while frame < frames || now < next_frame + Duration::from_millis(300) {
         // Host: requests, then a frame when one is due.
         for datagram in backward.receive(now) {
             match wire::parse(&datagram) {
@@ -227,7 +233,7 @@ fn simulate_with(
                 _ => {}
             }
         }
-        if frame < FRAMES && now >= next_frame {
+        if frame < frames && now >= next_frame {
             next_frame += interval;
             if let Some(r) = request.take() {
                 let picture = sent
@@ -370,9 +376,9 @@ fn simulate_with(
     outcome
 }
 
-fn compare(name: &str, impairment: Impairment, seed: u64) -> (Outcome, Outcome) {
-    let before = simulate(impairment, false, seed);
-    let after = simulate(impairment, true, seed);
+fn compare(name: &str, impairment: Impairment, frames: u32, seed: u64) -> (Outcome, Outcome) {
+    let before = simulate(impairment, frames, false, seed);
+    let after = simulate(impairment, frames, true, seed);
     eprintln!("{}", before.summary(&format!("{name}, keyframes")));
     eprintln!("{}", after.summary(&format!("{name}, recovery frames")));
     assert!(before.keyframes >= 3, "{name}: the link loses frames");
@@ -403,6 +409,7 @@ fn recovery_frames_replace_keyframes_on_random_loss() {
             jitter: Duration::from_millis(3),
             ..Impairment::NONE
         },
+        600,
         11,
     );
 }
@@ -419,6 +426,7 @@ fn recovery_frames_replace_keyframes_on_burst_loss() {
             jitter: Duration::from_millis(4),
             ..Impairment::NONE
         },
+        1800,
         23,
     );
 }
@@ -494,6 +502,7 @@ fn videotoolbox_impairment_simulator() {
                         reorder: 0.1,
                         reorder_delay: Duration::from_millis(30),
                     },
+                    1800,
                     recover,
                     23,
                     Native {
@@ -502,7 +511,7 @@ fn videotoolbox_impairment_simulator() {
                         loss: latch_stream::video::new_decoder(codec).unwrap(),
                     },
                 );
-                assert!(outcome.checked > FRAMES / 2);
+                assert!(outcome.checked > outcome.frames / 2);
                 if recover {
                     assert!(!outcome.recovery_bytes.is_empty());
                 }

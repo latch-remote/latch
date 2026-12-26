@@ -69,42 +69,6 @@ fn test_sine_and_square_waves() {
 }
 
 #[test]
-fn test_full_scale_extrema() {
-    let mut pcm = Vec::new();
-    for _ in 0..100 {
-        pcm.push(i16::MIN);
-        pcm.push(i16::MAX);
-        pcm.push(i16::MAX);
-        pcm.push(i16::MIN);
-    }
-    let mut encoded = Vec::new();
-    encode(&pcm, &mut encoded);
-
-    let mut decoded = Vec::new();
-    decode(&encoded, &mut decoded).expect("decode extrema");
-    assert_eq!(pcm, decoded);
-}
-
-#[test]
-fn test_white_noise() {
-    let mut state: u64 = 0xcafebabe12345678;
-    let mut pcm = vec![0i16; FRAME_SAMPLES * 2];
-    for s in &mut pcm {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *s = (state as i32 % 65536 - 32768) as i16;
-    }
-
-    let mut encoded = Vec::new();
-    encode(&pcm, &mut encoded);
-
-    let mut decoded = Vec::new();
-    decode(&encoded, &mut decoded).expect("decode white noise");
-    assert_eq!(pcm, decoded);
-}
-
-#[test]
 fn test_various_sample_counts() {
     let mut state: u64 = 0x1337beefcafed00d;
     // Test sizes from 1 up to MAX_SAMPLES

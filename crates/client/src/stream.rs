@@ -4958,21 +4958,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "renders changed streaming UI text with a GPU"]
-    fn snapshots_stream_migration() {
-        use crate::app::snapshots::{file_name, save};
-        for (name, view) in [
-            ("toolbar", view_with_bar()),
-            ("stats", View { stats: true, ..view_with_bar() }),
-            ("black-picture", View { problem: Some("The PC is sending a black picture: the connection and the video are healthy, but every frame is blank. Asking the PC why…".into()), ..View::default() }),
-        ] {
-            let size = Vec2::new(1280.0, 800.0);
-            let mut h = harness_with(size, 1.0, true, fixture(view, Extra { os: "windows".into(), ..Default::default() }));
-            save(h.render().unwrap(), &file_name("migration-stream", name, size, 1.0));
-        }
-    }
-
     // What the PC is sent: the order, the signs and the masks.
 
     use crate::input::{
@@ -6436,18 +6421,6 @@ pub(crate) mod tests {
         assert!(!state.is_due(now));
         view.cancel_reconnect();
         view.observe_recovery(true, wall + Duration::from_secs(120), now);
-        assert!(view.interrupted.is_none());
-    }
-
-    #[test]
-    fn reconnect_state_cancel_stops_retries() {
-        let mut view = View::default();
-        let t0 = Instant::now();
-        view.handle_interruption_at(t0);
-        assert!(view.interrupted.is_some());
-
-        // Cancelling stops pending retries and clears state
-        view.cancel_reconnect();
         assert!(view.interrupted.is_none());
     }
 

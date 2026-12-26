@@ -5644,7 +5644,7 @@ mod tests {
                 _: bool,
                 _: Option<video::Frame>,
             ) -> anyhow::Result<Option<video::Frame>> {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(12));
                 Ok(Some(video::Frame::default()))
             }
         }
@@ -5688,7 +5688,7 @@ mod tests {
         inner.queue_cv.notify_all();
         worker.join().unwrap();
         let capacity = inner.stats.lock().decode_capacity_fps;
-        assert!(capacity > 0 && capacity <= 50, "{capacity}");
+        assert!(capacity > 0 && capacity <= 90, "{capacity}");
         assert!(rx
             .try_iter()
             .any(|e| matches!(e, Event::Notice(s) if s.contains("This machine decodes about"))));
