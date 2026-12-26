@@ -3,7 +3,21 @@ name: pairs
 on:
   push:
     branches: [main]
+    paths: &paths
+      - .github/workflows/pairs.yml
+      - scripts/pairs.py
+      - tests/pairs/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - crates/**
+      - vendor/**
+      # Compiled into tests with include_str!.
+      - docs/PLATFORMS.md
+      - docs/PROTOCOL.md
   pull_request:
+    paths: *paths
   workflow_dispatch:
 
 permissions:

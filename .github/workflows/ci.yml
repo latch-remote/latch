@@ -3,7 +3,27 @@ name: ci
 on:
   push:
     branches: [main, master]
+    # Everything runs unless every changed file is on this list: files no
+    # job here reads. The last matching pattern wins. Two documents are
+    # compiled into tests (include_str!), so they are put back.
+    paths: &paths
+      - "**"
+      - "!docs/**"
+      - docs/PLATFORMS.md
+      - docs/PROTOCOL.md
+      - "!site/**"
+      - "!packaging/**"
+      - "!flake.*"
+      - "!scripts/bump-packaging.py"
+      - "!README.md"
+      - "!CONTRIBUTING.md"
+      - "!CODE_OF_CONDUCT.md"
+      - "!SECURITY.md"
+      - "!SUPPORT.md"
+      - "!.github/**"
+      - .github/workflows/ci.yml
   pull_request:
+    paths: *paths
 
 permissions:
   contents: read
