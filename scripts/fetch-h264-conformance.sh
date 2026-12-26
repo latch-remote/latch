@@ -6,17 +6,8 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 dest="$root/crates/codec/tests/conformance"
 mkdir -p "$dest/.archives"
 base=https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1
-while read -r sha name; do
-    archive="$dest/.archives/$name.zip"
-    if [ ! -f "$archive" ]; then
-        curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 "$base/$name.zip" -o "$archive.partial"
-        mv "$archive.partial" "$archive"
-    fi
-    printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 --check --status
-    mkdir -p "$dest/$name"
-    # Only original media and readmes; trace logs are enormous.
-    unzip -oq "$archive" '*.264' '*.h264' '*.jsv' '*.yuv' '*.qcif' '*readme*' '*Readme*' -d "$dest/$name" 2>/dev/null || [ "$?" -eq 11 ]
-done <<'MANIFEST'
+manifest() {
+    cat <<'MANIFEST'
 ecaed4a05d02c8ffc0ec7dd02a640f87ba9d9f8c2dab3273ef1d6da3d7f8568e AUD_MW_E
 f21e1b0b7b820ac6f078bc5e9aa3284e068d2fdf1192e6c5c42509a070b8bb84 BA1_FT_C
 399eae2eb03f82fc291bdc4fe9cedd110b40a96368ffe1e1bcf9ff6436fa9df7 BA1_Sony_D
@@ -56,6 +47,21 @@ f21e06d253b205aa65e796158daecfbcfc4ea2b5c41af1412f6bdd54a0a59977 SVA_NL2_E
 9038147c4300ae373c07c41d0a172ac593339978f36470a2561e6b4c5da65645 HCBP1_HHI_A
 9847f5d4941ac05c0736f9777398005d7fa72faea6f283a18e2fa72c8ea42659 HCBP2_HHI_A
 MANIFEST
+}
+# The server limits each connection to under 1 MB/s, so fetch several at once.
+manifest | while read -r _ name; do
+    [ -f "$dest/.archives/$name.zip" ] || printf '%s\n' "$name"
+done | xargs -P 8 -I '{}' sh -c '
+    curl --silent --show-error --fail --location --retry 5 --retry-all-errors --retry-delay 5 "$1/$3.zip" -o "$2/$3.zip.partial" &&
+    mv "$2/$3.zip.partial" "$2/$3.zip"
+' sh "$base" "$dest/.archives" '{}'
+manifest | while read -r sha name; do
+    archive="$dest/.archives/$name.zip"
+    printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 --check --status
+    mkdir -p "$dest/$name"
+    # Only original media and readmes; trace logs are enormous.
+    unzip -oq "$archive" '*.264' '*.h264' '*.jsv' '*.yuv' '*.qcif' '*readme*' '*Readme*' -d "$dest/$name" 2>/dev/null || [ "$?" -eq 11 ]
+done
 # Deliberate exclusions after inspecting the archive readmes:
 # BA3_SVA_C, NL3_SVA_E, SL1_SVA_B: B slices.
 # FM1_BT_B, FM1_FT_E, FM2_SVA_C: FMO.

@@ -1,9 +1,20 @@
 name: hostile networks
 
 on:
-  pull_request:
   push:
     branches: [main]
+    paths: &paths
+      - .github/workflows/netlab.yml
+      - scripts/netlab/**
+      - scripts/audit-native.*
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - crates/**
+      - vendor/**
+  pull_request:
+    paths: *paths
 
 permissions:
   contents: read

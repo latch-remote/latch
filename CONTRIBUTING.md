@@ -50,6 +50,14 @@ codec tests compare against FFmpeg and the ITU conformance streams
 (`scripts/fetch-h264-conformance.sh`) and skip quietly when those are not
 there.
 
+Each worktree has its own `target`, which grows to several gigabytes. To see
+which ones have gone unused for a week, then remove that build output:
+
+```bash
+python3 scripts/dev/clean-targets.py
+python3 scripts/dev/clean-targets.py --delete
+```
+
 ## Where things live
 
 | Crate | What is in it |

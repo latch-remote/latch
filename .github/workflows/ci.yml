@@ -3,7 +3,27 @@ name: ci
 on:
   push:
     branches: [main, master]
+    # Everything runs unless every changed file is on this list: files no
+    # job here reads. The last matching pattern wins. Two documents are
+    # compiled into tests (include_str!), so they are put back.
+    paths: &paths
+      - "**"
+      - "!docs/**"
+      - docs/PLATFORMS.md
+      - docs/PROTOCOL.md
+      - "!site/**"
+      - "!packaging/**"
+      - "!flake.*"
+      - "!scripts/bump-packaging.py"
+      - "!README.md"
+      - "!CONTRIBUTING.md"
+      - "!CODE_OF_CONDUCT.md"
+      - "!SECURITY.md"
+      - "!SUPPORT.md"
+      - "!.github/**"
+      - .github/workflows/ci.yml
   pull_request:
+    paths: *paths
 
 permissions:
   contents: read
@@ -21,12 +41,26 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  test-windows:
+  # Clippy, the tests and the release build share no compiled output, so each
+  # gets its own runner.
+  clippy:
     permissions:
       contents: read
-    runs-on: windows-latest
-    # A hung test fails the job instead of holding a runner for hours.
-    timeout-minutes: 45
+    name: clippy (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+            platform: linux-x64
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,9 +72,80 @@ jobs:
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: fmt
+        if: matrix.platform == 'linux-x64'
         run: cargo fmt --all -- --check
+      - name: native deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  release-build:
+    permissions:
+      contents: read
+    name: release build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+            platform: linux-x64
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ matrix.platform == 'macos-arm64' && 'aarch64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: native deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: release build
+        if: runner.os == 'Windows'
+        run: cargo build --locked --workspace --release
+      - name: release app
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --release -p latch-host --target aarch64-apple-darwin
+          bash scripts/bundle-macos.sh
+      - name: release host
+        if: runner.os == 'Linux'
+        run: cargo build --locked --release -p latch-host
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os != 'macOS'
+        # A convenience download. A full artifact quota must not fail the build.
+        continue-on-error: true
+        with:
+          name: latch-host-${{ matrix.platform == 'windows-x64' && 'windows' || matrix.platform }}
+          path: target/release/latch-host${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+          retention-days: 3
+
+  test-windows:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    # A hung test fails the job instead of holding a runner for hours.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: test
         run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: relay carrier timing
@@ -150,14 +255,6 @@ jobs:
             if ($LASTEXITCODE -eq 0) { throw "$rule remains" }
           }
           exit 0
-      - name: release build
-        run: cargo build --locked --workspace --release
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: latch-host-windows
-          path: target/release/latch-host.exe
-          if-no-files-found: error
-          retention-days: 3
 
   test-macos:
     permissions:
@@ -177,9 +274,6 @@ jobs:
       - name: public manifest installer checks
         run: bash scripts/test-release-manifest.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: aarch64-apple-darwin
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
@@ -187,14 +281,8 @@ jobs:
       # independent decoder, never part of Latch.
       - name: ffmpeg for the encoder tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
-      - name: clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --locked --workspace --all-targets --no-fail-fast
-      - name: release app
-        run: cargo build --locked --release -p latch-host --target aarch64-apple-darwin
-      - name: bundle
-        run: bash scripts/bundle-macos.sh
 
   test-linux-update-systemd:
     permissions:
@@ -250,8 +338,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
@@ -259,8 +345,6 @@ jobs:
       # needs client.conf, which pipewire-bin ships.
       - name: native deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libpipewire-0.3-dev pipewire-bin
-      - name: clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: Linux updater local-manifest fixture and rollback
@@ -278,8 +362,6 @@ jobs:
           assert len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.MULTILINE)) == 1, output
           assert not re.search(r"^test result:.*\b0 passed;", output, re.MULTILINE), output
           PY
-      - name: release host
-        run: cargo build --locked --release -p latch-host
       - name: headless Wayland portal capture
         run: |
           sudo apt-get install -y --no-install-recommends sway swaybg grim pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-wlr dbus-daemon meson ninja-build libpipewire-0.3-dev libinih-dev libgbm-dev libdrm-dev libsystemd-dev wayland-protocols
@@ -298,14 +380,9 @@ jobs:
         run: |
           cargo build --locked -p latch-relay
           python3 deploy/relay-tcp/selftest.py --binary target/debug/latch-relay
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: latch-host-linux-${{ matrix.arch }}
-          path: target/release/latch-host
-          if-no-files-found: error
-          retention-days: 3
 
-  deploy-selftest:
+  # Each takes seconds, and every job is billed a full minute.
+  selftests:
     permissions:
       contents: read
     runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
@@ -316,44 +393,23 @@ jobs:
           persist-credentials: false
       - name: node kit selftest
         run: bash deploy/node/selftest.sh
-  native-display-selftest:
-    permissions:
-      contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y xauth
-      - run: bash deploy/native/selftest.sh
-  relay-selftest:
-    permissions:
-      contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: relay installer selftest
+        if: ${{ !cancelled() }}
         run: bash deploy/relay/selftest.sh
-
-  # Nothing Latch builds may compile C, C++ or assembler (docs/ENGINE.md).
-  native-audit:
-    permissions:
-      contents: read
-    runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: native display selftest
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y xauth
+          bash deploy/native/selftest.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: ${{ !cancelled() }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ !cancelled() }}
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      # Nothing Latch builds may compile C, C++ or assembler (docs/ENGINE.md).
       - name: no C, C++ or assembler in the build graph
+        if: ${{ !cancelled() }}
         run: bash scripts/audit-native.sh
 
   # The H.264 decoder against the ITU-T H.264.1 conformance bitstreams:
@@ -371,6 +427,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      # Hundreds of megabytes from a slow server. The script pins every
+      # archive's SHA-256 and checks it on each run, cached or not.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: crates/codec/tests/conformance/.archives
+          key: h264-conformance-${{ hashFiles('scripts/fetch-h264-conformance.sh') }}
       - name: fetch the conformance bitstreams
         run: sh scripts/fetch-h264-conformance.sh
       - name: decode them
