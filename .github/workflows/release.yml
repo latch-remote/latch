@@ -23,7 +23,47 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# The builds run beside the tests, from a clean target directory.
 jobs:
+  # Never ship a binary whose tests were not run: `assemble` needs this job.
+  test:
+    permissions:
+      contents: read
+    name: test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+            platform: linux-x64
+          - runner: ${{ vars.LINUX_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # As in CI: the Wayland unit tests load libpipewire at run time, and its
+      # context needs client.conf, which pipewire-bin ships.
+      - name: native deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libpipewire-0.3-dev pipewire-bin
+      - name: ffmpeg for the encoder tests
+        if: runner.os == 'macOS'
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+      # macOS keeps cargo test, see .config/nextest.toml.
+      - name: test
+        run: ${{ runner.os == 'macOS' && 'cargo test --locked --workspace --all-targets --no-fail-fast' || 'cargo nextest run --locked --workspace --all-targets' }}
+
   macos:
     permissions:
       contents: read
@@ -36,12 +76,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: ffmpeg for the encoder tests
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
-      # Never ship a binary whose tests were not run.
-      - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: public manifest installer checks
         run: bash scripts/test-release-manifest.sh
       - name: build app
@@ -94,9 +128,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: build
         run: cargo build --locked --release -p latch-host
       - name: package
@@ -157,13 +188,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # As in CI: the Wayland unit tests load libpipewire at run time, and its
-      # context needs client.conf, which pipewire-bin ships.
       - name: native deps
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libpipewire-0.3-dev pipewire-bin
-      - name: test
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - name: build
         run: cargo build --locked --release -p latch-host
       - name: package
@@ -209,7 +235,7 @@ jobs:
 
   assemble:
     # Manual builds also retain a complete, validated private release bundle.
-    needs: [macos, windows, linux, codec-conformance]
+    needs: [test, macos, windows, linux, codec-conformance]
     runs-on: ${{ vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
