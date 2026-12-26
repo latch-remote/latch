@@ -51,7 +51,10 @@ filter = 'package(latch-engine) & test(/^mac::encoder::/) | package(latch-stream
 test-group = 'video-toolbox'
 threads-required = 2
 
-# The longest tests set the length of the run, so they start early.
+# The longest tests set the length of the run, so they start early. Not on
+# Windows: the first codec query after boot can take three seconds there, and
+# these allow two for the first picture.
 [[profile.default.overrides]]
+platform = 'cfg(not(windows))'
 filter = 'test(/^(flapping_udp_bounds|udp_return_and_a_second_outage|recovered_udp_switches_back)/) | test(/::(ten|three)_loss_free_minutes_are_exact/)'
 priority = 50
