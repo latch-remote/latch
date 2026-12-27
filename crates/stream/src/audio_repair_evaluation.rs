@@ -10,7 +10,7 @@ mod reference;
 #[path = "audio_playback_reference.rs"]
 mod playback_reference;
 
-fn player() -> Player {
+pub(super) fn player() -> Player {
     let (stop, _) = mpsc::channel();
     Player {
         channels: 2,
@@ -25,7 +25,7 @@ fn player() -> Player {
         output: Arc::new(Mutex::new(Output::Opening)),
         pulled: Arc::default(),
         gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-        max_queued: 96 * MAX_QUEUED_MS,
+        max_queued: queue_limit(48_000, 2),
         packets: 0,
         lost: 0,
         undecodable: 0,
@@ -957,4 +957,38 @@ fn player_play_deadline_expires_even_when_the_device_keeps_the_full_range_queued
     assert!(deadline < arrival);
     assert!(p.reservations.is_empty());
     assert_eq!(receiver.stats().2, 1);
+}
+
+#[test]
+fn excessive_jitter_cannot_silence_a_reopened_output_or_grow_its_queue() {
+    let mut p = player();
+    let mut mixer = Mixer::new(
+        48_000,
+        2,
+        48_000,
+        2,
+        p.queue.clone(),
+        p.pulled.clone(),
+        None,
+        p.gain.clone(),
+    )
+    .linked(p.link.clone());
+    let now = Instant::now();
+    let mut out = [0.0; 480];
+    // A replacement device inherits the jitter estimate from before the stall.
+    p.link.publish((0.250, 0.005));
+    p.last = vec![0.5; 480];
+    for tick in 0..30 {
+        if tick % 7 == 0 {
+            for _ in 0..7 {
+                p.queue_samples();
+            }
+        }
+        mixer.fill_at(&mut out, now + Duration::from_millis(5 * tick));
+    }
+    assert!(out.contains(&0.5), "playback never resumed");
+    for _ in 0..50 {
+        p.queue_samples();
+        assert!(p.queue.lock().len() <= p.max_queued);
+    }
 }

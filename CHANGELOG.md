@@ -42,6 +42,8 @@ GitHub release notes, so each version gets a heading of the form
 - Keep physical key mapping after focus or full-screen changes, match the
   display at any UI zoom, and keep the pointer aligned across wide displays.
   Disconnecting during a display change now cancels the restart.
+- Resume sound after a device change or underrun even when network jitter
+  exceeds the playback queue's 120 ms limit.
 
 ## 6.1.1 (2026-11-16)
 
