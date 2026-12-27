@@ -375,9 +375,9 @@ impl ClientApp {
     }
 
     pub(crate) fn native_pixels(ctx: &egui::Context) -> (u32, u32) {
-        let ppp = ctx
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or(ctx.pixels_per_point());
+        // egui-winit divides both monitor and window pixels by the full
+        // points scale, including UI zoom.
+        let ppp = ctx.pixels_per_point();
         let size = ctx
             .input(|i| i.viewport().monitor_size)
             .unwrap_or_else(|| ctx.screen_rect().size());
@@ -821,6 +821,9 @@ impl ClientApp {
                     self.view.interrupted = Some(stream::Interruption::Failed);
                 }
             }
+            if finished || self.view.interrupted.is_some() {
+                crate::keyboard::key_positions(false);
+            }
             if self.view.interrupted.is_some() {
                 let interruption = self.view.interrupted.take();
                 self.view.reset(ctx, Some(live));
@@ -872,7 +875,9 @@ impl ClientApp {
         }
 
         let size = Self::native_pixels(ctx);
-        if size == self.display_at_connect
+        if self.progress.lock().cancel
+            || self.power_sent.load(Ordering::Relaxed)
+            || size == self.display_at_connect
             || self.reconnect.is_some()
             || self.view.interrupted.is_some()
         {
@@ -4260,6 +4265,38 @@ pub(crate) mod snapshots {
         assert!(h
             .query_by_label_contains("offline or no longer takes power actions")
             .is_some());
+    }
+
+    #[test]
+    fn native_display_pixels_are_independent_of_ui_zoom() {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+        let mut raw = egui::RawInput::default();
+        let viewport = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.native_pixels_per_point = Some(2.0);
+        viewport.monitor_size = Some(egui::vec2(1536.0, 864.0));
+        let _ = ctx.run(raw, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), 2.5);
+            assert_eq!(ClientApp::native_pixels(ctx), (3840, 2160));
+        });
+    }
+
+    #[test]
+    fn disconnect_wins_over_a_pending_display_switch() {
+        let mut h = build(Setup::new(pcs()), MIN, 1.0, false);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.fullscreen = true;
+        app.last_pc = Some(Pc::default());
+        app.display_at_connect = (1920, 1080);
+        app.display_change = Some((
+            ClientApp::native_pixels(&ctx),
+            Instant::now() - Duration::from_secs(2),
+        ));
+        app.disconnect();
+        app.follow_display(&ctx, ((1920, 1080, 60), None));
+        assert!(app.reconnect.is_none());
+        assert!(app.display_change.is_none());
     }
 
     #[test]

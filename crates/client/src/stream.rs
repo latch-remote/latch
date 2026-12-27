@@ -450,7 +450,6 @@ impl View {
         }
         crate::macos::stream_owns_keys(false);
         crate::keyboard::owns_keys(false);
-        crate::keyboard::key_positions(false);
         ctx.options_mut(|o| o.zoom_with_keyboard = true);
         self.set_captured(ctx, false);
         self.bar_shown = false;
@@ -2713,12 +2712,14 @@ pub(crate) fn mouse_position_in_video(p: Pos2, video: Rect, ppp: f32) -> (i16, i
     let height = ((video.height() * ppp).round() as i16).max(2);
     // Rect's far edges are inclusive, but pixels are zero-based. Latch
     // sends width - 1 and height - 1 as the coordinate limits on the wire.
-    let x = ((p.x - video.left()) * ppp)
-        .round()
-        .clamp(0.0, f32::from(width - 1)) as i16;
-    let y = ((p.y - video.top()) * ppp)
-        .round()
-        .clamp(0.0, f32::from(height - 1)) as i16;
+    // A window spanning displays can exceed the signed wire dimensions.
+    // Compress that axis uniformly so its last pixels remain reachable.
+    let axis = |offset: f32, extent: f32, pixels: i16| {
+        let scale = ppp.min(f32::from(i16::MAX) / extent);
+        (offset * scale).round().clamp(0.0, f32::from(pixels - 1)) as i16
+    };
+    let x = axis(p.x - video.left(), video.width(), width);
+    let y = axis(p.y - video.top(), video.height(), height);
     (x, y, width, height)
 }
 
@@ -3541,6 +3542,16 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mouse_coordinates_keep_the_full_range_across_wide_hidpi_displays() {
+        let video = Rect::from_min_size(Pos2::new(-8000.0, 40.0), Vec2::new(20000.0, 1080.0));
+        let (x, y, width, height) = mouse_position_in_video(video.center(), video, 2.0);
+        assert_eq!((width, height), (i16::MAX, 2160));
+        assert!((x - width / 2).abs() <= 1);
+        assert_eq!(y, 1080);
+        assert_eq!(mouse_position_in_video(video.max, video, 2.0).0, width - 1);
     }
 
     #[test]
@@ -5066,6 +5077,18 @@ pub(crate) mod tests {
             (Some(false), false)
         );
         assert_eq!(caps_tap(Some(false), Some(true), true), (Some(true), true));
+    }
+
+    #[test]
+    fn focus_loss_releases_modifiers_without_downgrading_the_keyboard() {
+        let (mut h, tap) = recording(View::default(), true);
+        crate::keyboard::test_install(true);
+        h.state().view.held.physical_key(&*tap, 0xa1, true, 0xa1);
+        tap.take();
+        frame(&mut h, vec![Event::WindowFocused(false)], Modifiers::NONE);
+        assert_eq!(tap.take(), [Sent::Key(0xa1, false, 0), Sent::ReleaseAll]);
+        assert!(crate::keyboard::available());
+        crate::keyboard::test_install(false);
     }
 
     #[test]
