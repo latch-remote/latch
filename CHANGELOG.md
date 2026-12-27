@@ -18,6 +18,8 @@ GitHub release notes, so each version gets a heading of the form
 - Point to the line and column of invalid settings without copying private
   settings or folder names into the log. Keep the last working host settings
   during an in-place save.
+- Have `latch-relay` name invalid options and limits, reject ambiguous key
+  files, and exit with status 2 for configuration mistakes.
 - Keep a paste at the start of a stream from echoing back over the viewer's
   clipboard. Discard pending text when the host copies an image or files,
   and show how many bytes were copied when Latch shortens a long paste.

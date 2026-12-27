@@ -224,7 +224,11 @@ these two architectures across platforms. The daemon supports Linux and macOS.
 
 The daemon exposes create and fixed rendezvous attach. Forwarding joins paired
 inbound sockets using the server-issued capabilities. Run
-`cargo run -p latch-relay -- --help` for explicit operator configuration. TLS certificate/key are PEM files.
+`cargo run -p latch-relay -- --help` for explicit operator configuration. Pass a PEM chain
+with the leaf first to `--cert` and exactly one matching, unencrypted PEM
+private key to `--key`. Prefix relative filenames starting with a dash with `./`.
+The CLI exits with 0 for help, 2 for invalid options, limits or TLS identity,
+and 1 for file access, startup or runtime failures.
 The quota file must be created explicitly using `--initialize-quota` on first
 startup, and then retained on persistent storage across restarts.
 

@@ -57,33 +57,40 @@ impl Default for PilotLimits {
     }
 }
 impl PilotLimits {
-    fn validate(&self) -> io::Result<()> {
-        if !(4..=512).contains(&self.max_connections)
-            || self.max_sessions == 0
-            || self.max_sessions > 64
-            || self.connections_per_ip == 0
-            || self.connections_per_ip > self.max_connections
-            || self.sessions_per_ip == 0
-            || self.sessions_per_ip > self.max_sessions
-            || self.accepts_per_ip_per_minute == 0
-            || self.accepts_per_minute == 0
-            || self.max_rate_entries == 0
-            || self.max_rate_entries > 4096
-            || self.grant_ttl < Duration::from_secs(1)
-            || self.grant_ttl > Duration::from_secs(300)
-            || self.session_lifetime < Duration::from_secs(1)
-            || self.session_lifetime > Duration::from_secs(24 * 3600)
-            || self.session_bytes < 1024 * 1024
-            || self.handshake_timeout.is_zero()
-            || self.handshake_timeout > Duration::from_secs(60)
-            || self.stall_timeout.is_zero()
-            || self.stall_timeout > Duration::from_secs(5)
-            || self.idle_timeout.is_zero()
-            || self.idle_timeout > Duration::from_secs(300)
+    /// Check operator-supplied limits before opening listeners or a ledger.
+    pub fn validate(&self) -> io::Result<()> {
+        let problem = if !(4..=512).contains(&self.max_connections) {
+            "max_connections must be 4 to 512"
+        } else if !(1..=64).contains(&self.max_sessions) {
+            "max_sessions must be 1 to 64"
+        } else if !(1..=self.max_connections).contains(&self.connections_per_ip) {
+            "connections_per_ip must be 1 to max_connections"
+        } else if !(1..=self.max_sessions).contains(&self.sessions_per_ip) {
+            "sessions_per_ip must be 1 to max_sessions"
+        } else if self.accepts_per_ip_per_minute == 0 || self.accepts_per_minute == 0 {
+            "accepts_per_ip_per_minute and accepts_per_minute must be positive"
+        } else if !(1..=4096).contains(&self.max_rate_entries) {
+            "max_rate_entries must be 1 to 4096"
+        } else if !(Duration::from_secs(1)..=Duration::from_secs(300)).contains(&self.grant_ttl) {
+            "grant_ttl must be 1 to 300 seconds"
+        } else if !(Duration::from_secs(1)..=Duration::from_secs(86400))
+            .contains(&self.session_lifetime)
         {
-            return Err(invalid("invalid relay pilot limits"));
-        }
-        Ok(())
+            "session_lifetime must be 1 to 86400 seconds"
+        } else if self.session_bytes < 1024 * 1024 {
+            "session_bytes must be at least 1048576"
+        } else if self.handshake_timeout.is_zero()
+            || self.handshake_timeout > Duration::from_secs(60)
+        {
+            "handshake_timeout must be positive and at most 60 seconds"
+        } else if self.stall_timeout.is_zero() || self.stall_timeout > Duration::from_secs(5) {
+            "stall_timeout must be positive and at most 5 seconds"
+        } else if self.idle_timeout.is_zero() || self.idle_timeout > Duration::from_secs(300) {
+            "idle_timeout must be positive and at most 300 seconds"
+        } else {
+            return Ok(());
+        };
+        Err(invalid(problem))
     }
 }
 
@@ -99,6 +106,9 @@ pub struct DaemonConfig {
     tls: Arc<rustls::ServerConfig>,
 }
 impl DaemonConfig {
+    /// One durable quota reservation.
+    pub const MIN_MONTHLY_BYTES: u64 = crate::quota::LEASE;
+
     pub fn new(
         listen: SocketAddr,
         certificates: Vec<CertificateDer<'static>>,
