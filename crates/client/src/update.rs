@@ -98,7 +98,7 @@ impl std::fmt::Display for UpdateNotice {
     }
 }
 
-fn update_problem(error: &anyhow::Error) -> &'static str {
+pub(crate) fn update_problem(error: &anyhow::Error) -> &'static str {
     if let Some(notice) = error.downcast_ref::<UpdateNotice>() {
         return notice.0;
     }

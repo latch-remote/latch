@@ -37,8 +37,9 @@ pub enum Phase {
     Preparing,
     /// The command has been typed; waiting for the PC to fetch.
     Serving,
-    /// The PC has downloaded the executable; it is installing.
+    /// The sender finished writing. Only a later status confirms installation.
     Fetched,
+    Unconfirmed,
     Failed(String),
     /// Stopped or timed out without the PC fetching.
     Ended,
@@ -84,9 +85,15 @@ impl Handover {
                     let outcome = run(release, mac_ip, pc_ip, &input, &progress, &stop, &ctx);
                     let mut p = progress.lock();
                     match outcome {
-                        Ok(()) if p.phase == Phase::Fetched => {}
+                        Ok(()) if p.phase == Phase::Fetched => p.phase = Phase::Unconfirmed,
                         Ok(()) => p.phase = Phase::Ended,
-                        Err(e) => p.phase = Phase::Failed(format!("{e:#}")),
+                        Err(e) => {
+                            tracing::warn!(
+                                "host file transfer failed. {}",
+                                crate::update::update_problem(&e)
+                            );
+                            p.phase = Phase::Failed(crate::update::update_problem(&e).into());
+                        }
                     }
                     p.since = Instant::now();
                     ctx.request_repaint();
@@ -114,7 +121,10 @@ impl Handover {
                 "Typed the install command on {pc}; waiting for it to fetch {v} ({}s)",
                 p.since.elapsed().as_secs()
             ),
-            Phase::Fetched => format!("{pc} has fetched {v} and is installing it…"),
+            Phase::Fetched => format!("Sent {v} to {pc}. Waiting for the service to restart…"),
+            Phase::Unconfirmed => {
+                format!("Sent {v} but could not confirm installation on {pc}. Check its version.")
+            }
             Phase::Failed(e) => format!("Could not install on {pc}: {e}"),
             Phase::Ended => format!("{pc} never fetched {v}. Is its desktop unlocked?"),
         }
@@ -218,7 +228,13 @@ fn run(
     };
     progress.lock().version = Some(rel.version.clone());
     ctx.request_repaint();
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let exe = crate::update::host_exe(&rel).context("fetch latch-host.exe")?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let sha = update::sha256_hex(&exe);
     let script = script(mac_ip, &rel.version, &sha);
     let listener = TcpListener::bind(SocketAddr::from((mac_ip, HANDOVER_PORT)))
@@ -229,8 +245,14 @@ fn run(
     // Win+R, the command, Enter. The Run box takes a moment to appear.
     press_chord(input, &[input::VK_LWIN, input::VK_R], 0);
     std::thread::sleep(Duration::from_millis(1200));
+    if stop.load(Ordering::Relaxed) || !input.connected() {
+        return Ok(());
+    }
     input.text(&command(mac_ip));
     std::thread::sleep(Duration::from_millis(600));
+    if stop.load(Ordering::Relaxed) || !input.connected() {
+        return Ok(());
+    }
     press_chord(input, &[input::VK_RETURN], 0);
     {
         let mut p = progress.lock();
@@ -256,7 +278,7 @@ fn run(
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
                 if peer.ip() != pc_ip {
-                    tracing::warn!("handover: refused {peer}");
+                    tracing::warn!("handover: refused an unexpected peer");
                     let _ = http::write_bytes(&mut stream, 403, "text/plain", b"no");
                     continue;
                 }
@@ -266,7 +288,7 @@ fn run(
                 };
                 match (req.method.as_str(), req.path.as_str()) {
                     ("GET", "/u.ps1") => {
-                        tracing::info!("handover: {peer} fetched the script");
+                        tracing::info!("handover: sending the script");
                         let _ = http::write_bytes(
                             &mut stream,
                             200,
@@ -275,17 +297,24 @@ fn run(
                         );
                     }
                     ("GET", "/latch-host.exe") => {
-                        tracing::info!("handover: {peer} fetching the executable");
-                        let r =
-                            http::write_bytes(&mut stream, 200, "application/octet-stream", &exe);
-                        if r.is_ok() {
+                        let deadline =
+                            (started + SERVE_FOR).min(Instant::now() + Duration::from_secs(180));
+                        let sent = http::send_file(&mut stream, &exe, deadline, || {
+                            stop.load(Ordering::Relaxed)
+                        });
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        if sent.is_ok() {
                             fetched_at = Some(Instant::now());
                             let mut p = progress.lock();
                             p.phase = Phase::Fetched;
                             p.since = Instant::now();
                             ctx.request_repaint();
                         } else {
-                            tracing::warn!("handover: sending the executable: {r:?}");
+                            tracing::warn!(
+                                "handover: file transfer interrupted, waiting for a retry"
+                            );
                         }
                     }
                     _ => {
@@ -353,8 +382,25 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_send_does_not_claim_the_other_service_installed_it() {
+        let handover = Handover {
+            progress: Arc::new(Mutex::new(Progress {
+                phase: Phase::Fetched,
+                version: Some(Version::new(9, 1, 0)),
+                since: Instant::now(),
+            })),
+            stop: Arc::default(),
+        };
+        assert!(handover.active());
+        assert!(handover.status("PC").contains("Waiting"));
+        handover.progress.lock().phase = Phase::Unconfirmed;
+        assert!(!handover.active());
+        assert!(handover.status("PC").contains("could not confirm"));
+    }
+
+    #[test]
     fn a_large_reply_goes_out_whole_from_the_non_blocking_listener() {
-        use std::io::{Read, Write};
+        use std::io::Read;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         assert!(accept(&listener).unwrap().is_none(), "nothing waiting yet");
@@ -366,7 +412,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             let mut got = Vec::new();
             c.read_to_end(&mut got).unwrap();
-            got.len()
+            let split = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert!(got[split..].iter().all(|&b| b == 7));
+            got.len() - split
         });
         let (mut stream, _) = loop {
             if let Some(conn) = accept(&listener).unwrap() {
@@ -374,10 +422,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        stream.write_all(&body).unwrap();
+        http::send_file(
+            &mut stream,
+            &body,
+            Instant::now() + Duration::from_secs(10),
+            || false,
+        )
+        .unwrap();
         drop(stream);
         assert_eq!(reader.join().unwrap(), body.len());
     }
