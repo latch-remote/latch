@@ -44,6 +44,8 @@ GitHub release notes, so each version gets a heading of the form
   Disconnecting during a display change now cancels the restart.
 - Resume sound after a device change or underrun even when network jitter
   exceeds the playback queue's 120 ms limit.
+- Keep a delayed clipboard poll from replacing a newer paste, and recognize
+  a fresh copy of the original text on Mac and Linux hosts.
 
 ## 6.1.1 (2026-11-16)
 
