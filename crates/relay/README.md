@@ -26,7 +26,10 @@ Its ordinary HTTPS response is `200 OK` with a small text body.
 4. Each side calls `Transport::connect(config, attachment, keys)` which starts two
    cancellable workers, one TLS owner per lane. Calls return immediately.
    Await `Event::Ready` before submitting traffic. Ready requires authenticated
-   key confirmation on both lanes. A new attempt needs a new grant and new keys.
+   key confirmation on both lanes within one shared setup deadline. An early
+   payload from one lane counts against the receive queue and waits for Ready.
+   If setup fails, only Closed is delivered. A new attempt needs a new grant
+   and new keys.
 5. `try_send_datagram(&[u8])` accepts existing priority wire packets up to 1200
    bytes. `try_send_control(&[u8])` sends authenticated serialized control, up to
    16,359 bytes (16 KiB less the counter, AEAD tag and type byte).
