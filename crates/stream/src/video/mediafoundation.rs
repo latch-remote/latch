@@ -110,12 +110,14 @@ impl Drop for SharedSurface {
 type Pictures = Vec<(i64, DecodedNv12)>;
 
 struct Request {
+    input_pending: Option<super::InputPending>,
     bytes: Vec<u8>,
     time: i64,
     deadline: Instant,
     reply: mpsc::SyncSender<Result<(Pictures, &'static str)>>,
 }
 pub struct MfDecoder {
+    pub(super) input_pending: Option<super::InputPending>,
     requests: Option<mpsc::Sender<Request>>,
     stream: (Codec, u32, u32, u8),
     name: &'static str,
@@ -188,6 +190,7 @@ impl MfDecoder {
                     return;
                 }
                 for request in receive {
+                    decoder.picture_wait.input_pending = request.input_pending;
                     let result = decoder
                         .decode_until(&request.bytes, request.time, request.deadline)
                         .map(|frame| (frame, decoder.name()))
@@ -202,6 +205,7 @@ impl MfDecoder {
             .context("spawn Media Foundation decoder worker")?;
         Ok(Self {
             requests: Some(requests),
+            input_pending: None,
             stream: (codec, width, height, depth),
             name: worker_deadline::receive(&startup, worker_deadline::STARTUP)
                 .with_context(|| progress.describe())??,
@@ -237,10 +241,12 @@ impl MfDecoder {
             let (codec, width, height, depth) = self.stream;
             let next_time = self.next_time;
             let generation = self.generation;
+            let input_pending = self.input_pending.clone();
             *self = Self::with_stream(codec, width, height, depth)
                 .context(worker_deadline::ReopenFailed)?;
             self.next_time = next_time;
             self.generation = generation;
+            self.input_pending = input_pending;
         }
         let deadline = Instant::now() + worker_deadline::DECODE;
         self.progress.begin("queued access unit");
@@ -248,6 +254,7 @@ impl MfDecoder {
             .as_ref()
             .expect("reopened worker")
             .send(Request {
+                input_pending: self.input_pending.clone(),
                 bytes: annexb.to_vec(),
                 time,
                 deadline,

@@ -402,7 +402,15 @@ impl FrameSlot {
     }
 }
 
+#[cfg(any(windows, test))]
+pub type InputPending = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub trait Decoder: Send {
+    /// A live session can offer a further input while the worker polls for
+    /// its first picture. Synchronous callers have no independent queue.
+    #[cfg(windows)]
+    fn set_input_pending(&mut self, _pending: InputPending) {}
+
     /// One access unit: Annex B for H.264/HEVC, sized low-overhead OBUs for AV1.
     /// `None` when the decoder needs more data.
     /// `spare` is a drawn frame whose buffers may be filled instead of
@@ -743,6 +751,13 @@ impl Fallback {
 }
 
 impl Decoder for Fallback {
+    #[cfg(windows)]
+    fn set_input_pending(&mut self, pending: InputPending) {
+        if let Some(platform) = &mut self.platform {
+            platform.set_input_pending(pending);
+        }
+    }
+
     fn decode(&mut self, annexb: &[u8], idr: bool, spare: Option<Frame>) -> Result<Option<Frame>> {
         let time = self.next_time;
         self.next_time = self
@@ -876,6 +891,10 @@ struct MediaFoundation(mediafoundation::MfDecoder);
 
 #[cfg(windows)]
 impl Decoder for MediaFoundation {
+    fn set_input_pending(&mut self, pending: InputPending) {
+        self.0.input_pending = Some(pending);
+    }
+
     fn decode(
         &mut self,
         annexb: &[u8],

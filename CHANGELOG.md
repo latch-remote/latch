@@ -6,6 +6,8 @@ GitHub release notes, so each version gets a heading of the form
 
 ## Unreleased
 
+- Windows viewers can submit the next queued frame sooner when a decoder
+  holds the first picture until it receives more input.
 - Release downloads no longer include a source archive.
 - Latch 4.x and 5.x no longer update themselves, because the repository they
   check is private. Install the current version once from the release page.
