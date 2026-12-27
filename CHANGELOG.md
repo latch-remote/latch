@@ -12,6 +12,9 @@ GitHub release notes, so each version gets a heading of the form
 - Remove the default relay. The shared relay at `relay.latch.rune.foo` was
   shut down, so automatic relay recovery is now off until you name a relay you
   run, and older settings that still point to it are ignored.
+- When **Start with Windows** is on, a sign-in task retries every five
+  minutes if Windows skips the Run key or the host crashes. Choosing Stop
+  keeps the host off until you start it again or sign in again.
 - Keep Windows streams running through administrator prompts and the lock
   screen. To see and control these screens, enable **Control windows that
   run as administrator** and rerun **Set up as administrator**. Without
