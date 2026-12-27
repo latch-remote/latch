@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -189,7 +189,7 @@ pub fn parse_manifest(json: &[u8]) -> Result<Release> {
     let mut names = std::collections::BTreeSet::new();
     for asset in &release.assets {
         if !names.insert(&asset.name) {
-            bail!("manifest contains duplicate asset {}", asset.name);
+            bail!("manifest contains a duplicate asset name");
         }
         validate_published_asset(asset, &release.tag)?;
     }
@@ -216,14 +216,11 @@ fn validate_published_asset(asset: &Asset, tag: &str) -> Result<()> {
                 asset.name
             )
     {
-        bail!(
-            "{} must use its exact version-tagged public download URL",
-            asset.name
-        );
+        bail!("manifest asset must use its exact version-tagged public download URL");
     }
     require_digest(asset)?;
     if asset.size == 0 || asset.size > MAX_DOWNLOAD {
-        bail!("{} has an invalid published size", asset.name);
+        bail!("invalid published update size");
     }
     Ok(())
 }
@@ -277,52 +274,26 @@ fn download_with(
         .map(|(tag, _)| tag)
         .context("asset has no pinned public download URL")?;
     validate_published_asset(asset, tag)?;
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
+    let dir = dest.parent().context("missing update directory")?;
+    std::fs::create_dir_all(dir)?;
+    // The guard owns only the file it created. A failed create must never
+    // unlink a partial download left by another process.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut sink = Hashing {
+        inner: tmp.as_file_mut(),
+        sha: Sha256::new(),
+        written: 0,
+        limit: asset.size,
+    };
+    let status = fetch(&asset.url, &mut sink)?;
+    if status != 200 {
+        bail!("GitHub answered HTTP {status} for {}", asset.name);
     }
-    static NEXT_DOWNLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = NEXT_DOWNLOAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("part-{}-{serial}", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut options = std::fs::File::options();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        let mut sink = Hashing {
-            inner: &mut file,
-            sha: Sha256::new(),
-            written: 0,
-        };
-        let status = fetch(&asset.url, &mut sink)?;
-        if status != 200 {
-            bail!("GitHub answered HTTP {status} for {}", asset.name);
-        }
-        let got = hex(&sink.sha.finalize());
-        let written = sink.written;
-        if let Some(want) = &asset.sha256 {
-            if !got.eq_ignore_ascii_case(want) {
-                bail!("{} does not match its published SHA-256", asset.name);
-            }
-        }
-        if written != asset.size {
-            bail!(
-                "{} is {written} bytes, the release says {}",
-                asset.name,
-                asset.size
-            );
-        }
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, dest).with_context(|| dest.display().to_string())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    sink.verify(asset)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest)
+        .map_err(|e| e.error)
+        .context("save the verified update")?;
     Ok(())
 }
 
@@ -330,38 +301,62 @@ fn download_with(
 /// download is only as trustworthy as this check: the file may have been
 /// truncated or replaced since it was written.
 pub fn verify_asset(asset: &Asset, path: &Path) -> Result<()> {
+    verified_file(asset, path).map(drop)
+}
+
+/// Keep the checked file open across cache replacements. Reopening by
+/// name after verification could read a different build of the same tag.
+pub fn verified_file(asset: &Asset, path: &Path) -> Result<std::fs::File> {
     require_digest(asset)?;
-    let mut file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let mut file = std::fs::File::open(path).context("open the cached update")?;
     let mut sink = Hashing {
         inner: &mut std::io::sink(),
         sha: Sha256::new(),
         written: 0,
+        limit: asset.size,
     };
     std::io::copy(&mut file, &mut sink)?;
-    if asset.size == 0 || sink.written != asset.size {
-        bail!(
-            "{} is {} bytes, the release says {}",
-            asset.name,
-            sink.written,
-            asset.size
-        );
-    }
-    if let Some(want) = &asset.sha256 {
-        if !hex(&sink.sha.finalize()).eq_ignore_ascii_case(want) {
-            bail!("{} does not match its published SHA-256", asset.name);
-        }
-    }
-    Ok(())
+    sink.verify(asset)?;
+    file.rewind()?;
+    Ok(file)
 }
 
 struct Hashing<'a, W: Write> {
     inner: &'a mut W,
     sha: Sha256,
     written: u64,
+    limit: u64,
+}
+
+impl<W: Write> Hashing<'_, W> {
+    fn verify(self, asset: &Asset) -> Result<()> {
+        if self.written == 0 || self.written != asset.size {
+            bail!(
+                "incomplete update ({} of {} bytes)",
+                self.written,
+                asset.size
+            );
+        }
+        let digest = hex(&self.sha.finalize());
+        if !asset
+            .sha256
+            .as_ref()
+            .is_some_and(|h| digest.eq_ignore_ascii_case(h))
+        {
+            bail!("the update does not match its published SHA-256");
+        }
+        Ok(())
+    }
 }
 
 impl<W: Write> Write for Hashing<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.limit - self.written {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "update exceeds its published size",
+            ));
+        }
         let n = self.inner.write(buf)?;
         self.sha.update(&buf[..n]);
         self.written += n as u64;
@@ -381,10 +376,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn require_digest(asset: &Asset) -> Result<()> {
     match &asset.sha256 {
         Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(()),
-        _ => bail!(
-            "{} has no valid SHA-256 in the release manifest; refusing to install it",
-            asset.name
-        ),
+        _ => bail!("missing or invalid SHA-256 in the release manifest"),
     }
 }
 
@@ -436,7 +428,7 @@ fn fetch_with<S: Read + Write>(
             } else if loc.starts_with('/') && !loc.starts_with("//") {
                 format!("https://{host}{loc}")
             } else {
-                bail!("redirect to {loc:?} is not https");
+                bail!("release redirect did not use HTTPS");
             };
             continue;
         }
@@ -457,7 +449,7 @@ fn fetch_with<S: Read + Write>(
 fn split_url(url: &str) -> Result<(String, String)> {
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| anyhow!("{url:?} is not an https URL"))?;
+        .context("release URL must use HTTPS")?;
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -702,6 +694,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn an_interrupted_or_oversized_download_never_replaces_an_open_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(HOST_EXE);
+        let release = parsed_manifest(&public_manifest()).unwrap();
+        let asset = release.asset(HOST_EXE).unwrap();
+        std::fs::write(&dest, b"abc").unwrap();
+        let mut verified = verified_file(asset, &dest).unwrap();
+        for status in [None, Some(206), Some(500)] {
+            let result = download_with(asset, &dest, |_, sink| {
+                sink.write_all(b"abc")?;
+                assert_eq!(
+                    sink.write(b"d").unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+                status.context("interrupted")
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        }
+        let mut replacement = asset.clone();
+        replacement.sha256 = Some(sha256_hex(b"xyz"));
+        download_with(&replacement, &dest, |_, sink| {
+            sink.write_all(b"xyz")?;
+            Ok(200)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"xyz");
+        let mut bytes = Vec::new();
+        verified.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abc");
+    }
+
     struct Reply {
         response: std::io::Cursor<Vec<u8>>,
         request: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
@@ -767,7 +793,7 @@ mod tests {
     #[test]
     fn redirects_cannot_escape_approved_https_origins() {
         for location in [
-            "http://github.com/file",
+            "http://github.com/file?private-query",
             "https://evil.example/file",
             "//evil.example/file",
             "https://github.com@evil.example/file",
@@ -796,7 +822,7 @@ mod tests {
                     })
                 },
             );
-            assert!(result.is_err(), "{location}");
+            assert!(!format!("{:#}", result.unwrap_err()).contains(location));
         }
     }
 
