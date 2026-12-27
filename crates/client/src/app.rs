@@ -199,6 +199,7 @@ pub struct ClientApp {
 
 impl Drop for ClientApp {
     fn drop(&mut self) {
+        self.disconnect();
         crate::keyboard::shutdown();
         self.commit();
         self.save_tx.take();
@@ -651,6 +652,7 @@ impl ClientApp {
         let mut p = self.progress.lock();
         p.cancel = true;
         if let Some(l) = live.as_ref() {
+            l.clipboard.stop();
             l.input.release_all();
             l.session.stop();
         }
@@ -822,6 +824,8 @@ impl ClientApp {
                 }
             }
             if finished || self.view.interrupted.is_some() {
+                // The retry overlay keeps Live for its last picture only.
+                live.clipboard.stop();
                 crate::keyboard::key_positions(false);
             }
             if self.view.interrupted.is_some() {
@@ -3416,6 +3420,15 @@ pub(crate) mod snapshots {
     }
 
     #[test]
+    fn closing_the_window_cancels_an_unpublished_connection() {
+        let h = build(Setup::new(Discovery::default()), TYPICAL, 1.0, false);
+        let progress = h.state().progress.clone();
+        progress.lock().step = Step::Waiting;
+        drop(h);
+        assert!(progress.lock().cancel);
+    }
+
+    #[test]
     fn reconnect_disarms_os_input_before_the_next_frame() {
         let mut h = build(Setup::new(Discovery::default()), TYPICAL, 1.0, false);
         let out = std::rc::Rc::new(crate::input::Recorder::default());
@@ -4332,7 +4345,7 @@ pub(crate) mod snapshots {
                 "Another device is watching Gaming-PC.".into()
             ))
         );
-        assert!(h.state().live.lock().is_some());
+        assert!(h.state().live.lock().as_ref().unwrap().clipboard.stopped());
 
         h.run_steps(1);
         assert!(h.query_by_label("Another device took over").is_some());

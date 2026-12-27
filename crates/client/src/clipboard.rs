@@ -145,11 +145,6 @@ impl Sync {
     pub fn spawn(ip: Ipv4Addr, ctx: egui::Context) -> Self {
         let shared: Arc<Mutex<Shared>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        #[cfg(test)]
-        if std::env::var_os("LATCH_PAIR_RECORD").is_some() {
-            // Pair fixtures use an in-memory peer and never poll their dummy IP.
-            stop.store(true, Ordering::Relaxed);
-        }
         {
             let shared = shared.clone();
             let stop = stop.clone();
@@ -172,7 +167,11 @@ impl Sync {
 
     /// Text copied on the PC since the last call, once.
     pub fn take_incoming(&self) -> Option<String> {
-        self.shared.lock().incoming.take()
+        self.shared
+            .lock()
+            .incoming
+            .take()
+            .filter(|_| !self.stopped())
     }
 
     pub fn unsupported(&self) -> bool {
@@ -222,7 +221,7 @@ impl Sync {
     pub fn push(&self, text: String, mac_count: Option<isize>) -> Paste {
         let fitted = Clipboard::fit(&text, 0);
         let sh = self.shared.lock();
-        if !sh.needs(&fitted, mac_count) {
+        if self.stopped() || !sh.needs(&fitted, mac_count) {
             return Paste::Now;
         }
         let id = self.pastes.fetch_add(1, Ordering::Relaxed) + 1;
@@ -250,6 +249,9 @@ impl Sync {
             }
             let before = {
                 let mut sh = shared.lock();
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 if sh.unsupported || poke.is_some_and(|(_, seq)| sh.last_seq != seq) {
                     // The PC copied something or cannot sync: paste what it has.
                     sh.finish(id);
@@ -304,8 +306,13 @@ impl Sync {
         sh.gave_up = sh.gave_up.max(id);
     }
 
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shared.lock().incoming = None;
     }
 
     /// Mark paste `id` as arrived, as its worker would.
@@ -452,6 +459,11 @@ fn fetch(ip: Ipv4Addr) -> Result<Clipboard, Fail> {
 }
 
 fn poll_loop(ip: Ipv4Addr, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, ctx: egui::Context) {
+    #[cfg(test)]
+    if std::env::var_os("LATCH_PAIR_RECORD").is_some() {
+        // Pair fixtures send to an in-memory peer and never poll their dummy IP.
+        return;
+    }
     let mut failures = 0u32;
     let mut pokes_seen = 0u64;
     while !stop.load(Ordering::Relaxed) {
@@ -473,6 +485,9 @@ fn poll_loop(ip: Ipv4Addr, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, ct
         // Publish the poll and its result together. A paste waiting for
         // this copy must see the new sequence before it decides to send.
         let mut sh = shared.lock();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         sh.polled = pokes_seen;
         match result {
             Ok(c) => {
@@ -571,7 +586,7 @@ mod tests {
         Sync {
             ip: Ipv4Addr::LOCALHOST,
             shared: Arc::default(),
-            stop: Arc::new(AtomicBool::new(true)),
+            stop: Arc::new(AtomicBool::new(false)),
             ctx: egui::Context::default(),
             pastes: AtomicU64::new(0),
             #[cfg(test)]
@@ -585,6 +600,14 @@ mod tests {
             seq,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_late_poll_cannot_overwrite_the_clipboard_after_stop() {
+        let s = sync();
+        s.stop();
+        s.shared.lock().incoming = Some("late copy".into());
+        assert!(s.take_incoming().is_none());
     }
 
     #[test]
