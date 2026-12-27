@@ -21,6 +21,7 @@ use latch_proto::wire::{self, Datagram};
 use latch_stream::session::RelayRoute;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -191,6 +192,8 @@ impl Server {
         })?;
         latch_proto::transport::configure_socket(&udp, 8 * 1024 * 1024, 8 * 1024 * 1024)?;
         udp.set_read_timeout(Some(Duration::from_millis(200)))?;
+        // The paced sender must release the encoder even on a full socket.
+        udp.set_write_timeout(Some(Duration::from_millis(20)))?;
         let server = Arc::new(Self {
             udp,
             epoch: Instant::now(),
@@ -797,17 +800,19 @@ impl Server {
             Ok(w) => w,
             Err(e) => return format!("the connection failed: {e}"),
         };
-        if let Err(e) = control::write_message(&mut writer, &Message::Accept(accept.clone())) {
+        if let Err(e) = control::write_tcp(&mut writer, &Message::Accept(accept.clone())) {
             return format!("the viewer left before the stream started ({e})");
         }
         if let Some(problem) = input_problem {
-            let _ = control::write_message(
+            if let Err(e) = control::write_tcp(
                 &mut writer,
                 &Message::Notice(Notice {
                     kind: "input".into(),
                     message: problem,
                 }),
-            );
+            ) {
+                return format!("the viewer left before the stream started ({e})");
+            }
         }
         let (messages, inbox) = mpsc::sync_channel(128);
         let reader = tcp.try_clone();
@@ -1306,9 +1311,7 @@ impl Server {
         }
         session.stop.store(true, Ordering::Release);
         session.relay.shutdown();
-        if let Some(mut w) = session.control_writer.lock().take() {
-            let _ = w.flush();
-        }
+        session.control_writer.lock().take();
         // Close our side first and read until the viewer closes too, for at
         // most two report intervals: a report arriving at a fully closed
         // socket draws a reset, which can discard the End before the viewer
@@ -1684,7 +1687,7 @@ impl Session {
     fn send_tcp(&self, msg: &Message) -> bool {
         let mut guard = self.control_writer.lock();
         if let Some(writer) = guard.as_mut() {
-            control::write_message(writer, msg).is_ok() && writer.flush().is_ok()
+            control::write_tcp(writer, msg).is_ok()
         } else {
             false
         }
@@ -2492,16 +2495,18 @@ fn paced_video(
                 },
             );
         }
+        let mut sent = true;
         let result = packetizer.packetize_batches(&out, |batch| {
-            send_paced_batch(
-                server,
-                session,
-                &mut sender,
-                &mut pacer,
-                batch,
-                addr,
-                Some(queued),
-            );
+            sent = sent
+                && send_paced_batch(
+                    server,
+                    session,
+                    &mut sender,
+                    &mut pacer,
+                    batch,
+                    addr,
+                    Some(queued),
+                );
         });
         if let Err(error) = result {
             server.log(format!(
@@ -2509,6 +2514,9 @@ fn paced_video(
                 number,
                 frame.data.len()
             ));
+            sent = false;
+        }
+        if !sent {
             recovery_lost(session);
             lost_reference = true;
             continue;
@@ -2580,13 +2588,11 @@ fn send_paced_batch(
                 .queue_us
                 .fetch_max(queued.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        send_batch(
-            sender,
-            &server.udp,
-            session,
-            &batch[sent..sent + count],
-            addr,
-        );
+        if !send_batch(session, &batch[sent..sent + count], |packets| {
+            sender.send(&server.udp, packets, addr)
+        }) {
+            return false;
+        }
         sent += count;
     }
     sent == batch.len()
@@ -2687,21 +2693,19 @@ fn audio_problem(server: &Server, session: &Session, message: String) {
 
 /// Retry only an unsent suffix: batch syscalls can succeed partially.
 fn send_batch(
-    sender: &mut latch_proto::transport::SendBatch,
-    udp: &UdpSocket,
     session: &Session,
     batch: &[Vec<u8>],
-    to: SocketAddr,
-) {
+    mut send: impl FnMut(&[Vec<u8>]) -> std::io::Result<usize>,
+) -> bool {
     if session.relay.active() {
-        return;
+        return false;
     }
     let mut sent = 0;
     let mut failures = 0;
     while sent < batch.len() && !session.stopping() {
         #[cfg(all(test, target_os = "macos"))]
         tests::SEND_CALLS.with(|s| s.set(s.get() + (batch.len() - sent) as u64));
-        match sender.send(udp, &batch[sent..], to) {
+        match send(&batch[sent..]) {
             Ok(n) if n > 0 => {
                 let bytes: usize = batch[sent..sent + n].iter().map(Vec::len).sum();
                 session.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -2715,14 +2719,14 @@ fn send_batch(
                     .err()
                     .is_some_and(|e| latch_proto::transport::send_buffer_full(&e));
                 if !retry || failures >= 3 {
-                    session.keyframe.store(true, Ordering::Release);
-                    return;
+                    return false;
                 }
                 session.transport.retries.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_micros(200));
             }
         }
     }
+    sent == batch.len()
 }
 
 /// One datagram, retried briefly when the socket's buffer is full (macOS

@@ -543,6 +543,14 @@ pub fn write_message(w: &mut impl Write, message: &Message) -> std::io::Result<(
     w.write_all(&payload)
 }
 
+/// A failed TCP write may leave a partial length or body on the wire.
+/// Wake the reader and prevent any later message from extending that body.
+pub fn write_tcp(stream: &mut std::net::TcpStream, message: &Message) -> std::io::Result<()> {
+    write_message(stream, message).inspect_err(|_| {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    })
+}
+
 /// Reads one message. A length over [`MAX_MESSAGE`] or a payload that is
 /// not the type's JSON is `InvalidData`.
 pub fn read_message(r: &mut impl Read) -> std::io::Result<Message> {

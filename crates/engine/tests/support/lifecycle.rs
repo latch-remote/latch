@@ -375,6 +375,80 @@ fn a_stuck_media_thread_is_left_behind_at_the_deadline() {
 }
 
 #[test]
+fn failed_control_write_releases_the_reader_even_if_the_peer_stays_open() {
+    use std::io::Read;
+
+    let session = session("127.0.0.1:9".parse().unwrap());
+    let (mut host, _peer) = sockets();
+    *session.control_writer.lock() = Some(host.try_clone().unwrap());
+    host.shutdown(Shutdown::Write).unwrap();
+    assert!(!session.send_tcp(&Message::Keepalive));
+    host.set_nonblocking(true).unwrap();
+    match host.read(&mut [0]) {
+        Ok(0) => {}
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {}
+        result => panic!("reader still waiting on the peer: {result:?}"),
+    }
+}
+
+#[test]
+fn backpressure_retries_only_the_unsent_suffix_and_stops_at_the_limit() {
+    let session = session("127.0.0.1:9".parse().unwrap());
+    let packets = [vec![1], vec![2, 2], vec![3, 3, 3]];
+    let mut attempts = [Ok(1), Err(std::io::ErrorKind::WouldBlock), Ok(2)].into_iter();
+    assert!(send_batch(&session, &packets, |remaining| {
+        let result = attempts.next().unwrap();
+        assert_eq!(
+            remaining,
+            if attempts.len() == 2 {
+                &packets[..]
+            } else {
+                &packets[1..]
+            }
+        );
+        result.map_err(Into::into)
+    }));
+    assert_eq!(session.bytes.load(Ordering::Relaxed), 6);
+    assert_eq!(session.transport.retries.load(Ordering::Relaxed), 1);
+    let mut blocked = 0;
+    assert!(!send_batch(&session, &packets, |_| {
+        blocked += 1;
+        assert!(blocked <= 3);
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }));
+    assert_eq!(blocked, 3);
+    assert_eq!(session.bytes.load(Ordering::Relaxed), 6);
+}
+
+#[test]
+fn failed_video_batch_releases_backpressure_and_invalidates_queued_references() {
+    let server = Server::bind(0, test_options::options()).unwrap();
+    // An IPv6 destination on the IPv4 socket fails without sending any traffic.
+    let mut session = session("[::1]:9".parse().unwrap());
+    Arc::get_mut(&mut session).unwrap().recovery.enabled = true;
+    let (tx, rx) = mpsc::sync_channel(2);
+    for picture in 0..2 {
+        let frame = EncodedVideo {
+            data: vec![1; 64_000],
+            keyframe: picture == 0,
+            captured: Instant::now(),
+            picture,
+            generation: 0,
+            recovery: None,
+        };
+        session.transport.pending.fetch_add(1, Ordering::Release);
+        tx.send((frame, Instant::now())).unwrap();
+    }
+    drop(tx);
+    paced_video(&server, &session, rx);
+    assert_eq!(session.transport.pending.load(Ordering::Acquire), 0);
+    assert!(session.keyframe.load(Ordering::Acquire));
+    assert_eq!(session.frames.load(Ordering::Relaxed), 0);
+    assert!(session.recovery.sent.lock().is_empty());
+    assert_eq!(session.transport.errors.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn relay_control_backlog_ends_cleanly_at_its_bound() {
     let session = session("127.0.0.1:9".parse().unwrap());
     let mut inbox = VecDeque::new();

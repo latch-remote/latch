@@ -46,6 +46,8 @@ GitHub release notes, so each version gets a heading of the form
   exceeds the playback queue's 120 ms limit.
 - Keep a delayed clipboard poll from replacing a newer paste, and recognize
   a fresh copy of the original text on Mac and Linux hosts.
+- Restart video at a keyframe after a failed UDP batch. Close the control
+  connection when a write fails so the session can reconnect.
 
 ## 6.1.1 (2026-11-16)
 

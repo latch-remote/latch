@@ -28,6 +28,7 @@ use latch_proto::video::{
 use latch_proto::wire::{self, Datagram};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(test)]
 use std::io::Write;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -2822,7 +2823,9 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     inner.trace_stage("control upgraded");
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(START_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
+    if tcp.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT)).is_err() {
+        return fail("connecting", "could not bound stream control writes".into());
+    }
     let writer = match tcp.try_clone() {
         Ok(writer) => writer,
         Err(_) => {
@@ -3123,9 +3126,11 @@ fn send_control(inner: &Inner, message: &Message) -> bool {
     send_tcp(inner, message)
 }
 fn send_tcp(inner: &Inner, message: &Message) -> bool {
-    inner.control_writer.lock().as_mut().is_some_and(|writer| {
-        control::write_message(writer, message).is_ok() && writer.flush().is_ok()
-    })
+    inner
+        .control_writer
+        .lock()
+        .as_mut()
+        .is_some_and(|writer| control::write_tcp(writer, message).is_ok())
 }
 
 fn relay_bandwidth_limited(stats: &Stats) -> bool {
@@ -3254,7 +3259,7 @@ fn control_loop_observed(
         turns += 1;
         if inner.stopping() {
             if let Some(w) = inner.control_writer.lock().as_mut() {
-                let _ = control::write_message(
+                let _ = control::write_tcp(
                     w,
                     &Message::End(control::End {
                         code: control::end::ENDED,
