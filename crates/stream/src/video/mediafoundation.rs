@@ -1815,6 +1815,23 @@ mod tests {
         let mut reference = latch_codec::h264::Decoder::new();
         let mut waiting = std::collections::BTreeMap::new();
         let units = latch_codec::h264::nal::access_units(bytes);
+        assert_eq!(units.len(), 24);
+        let last_time = (units.len() - 1) as i64 * 166667;
+        let start = Instant::now();
+        let mut first = true;
+        let mut check = |pictures: Pictures, waiting: &mut std::collections::BTreeMap<_, _>| {
+            for (time, picture) in pictures {
+                if first {
+                    eprintln!(
+                        "FIRST_PICTURE case=rejected_sps elapsed_us={} sample_time={time}",
+                        start.elapsed().as_micros()
+                    );
+                    first = false;
+                }
+                let expected = waiting.remove(&time).expect("a new, known picture");
+                check_picture(&picture, &expected);
+            }
+        };
         for (index, unit) in units.iter().enumerate() {
             assert_eq!(
                 latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)
@@ -1824,17 +1841,22 @@ mod tests {
             let time = index as i64 * 166667;
             let expected = reference.decode(unit)?.expect("reference picture").clone();
             waiting.insert(time, expected);
-            // An SPS left as it was does not promise a picture per call, so take
-            // each one when it comes, as the session does.
-            for (time, picture) in decoder.decode_frames(unit, time)? {
-                let expected = waiting.remove(&time).expect("a new, known picture");
-                check_picture(&picture, &expected);
-            }
+            check(decoder.decode_frames(unit, time)?, &mut waiting);
+        }
+        // Rejected syntax disables polling. NEED_MORE_INPUT on the final
+        // submission can race a worker finishing earlier pictures. Collect
+        // those outputs without feeding another access unit or retrying any
+        // input. Only the last picture may be held until the next input.
+        let deadline = Instant::now() + worker_deadline::DECODE;
+        while waiting.keys().any(|&time| time != last_time) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            check(decoder.decode_frames(&[], last_time)?, &mut waiting);
         }
         assert!(
-            units.len() > 1 && waiting.len() <= 1,
-            "{} never came",
-            waiting.len()
+            waiting.keys().all(|&time| time == last_time),
+            "missing sample times {:?}: {}",
+            waiting.keys(),
+            decoder.diagnostics()
         );
         Ok(())
     }
