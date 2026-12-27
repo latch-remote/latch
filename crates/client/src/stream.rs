@@ -152,11 +152,8 @@ impl ReconnectState {
 
     pub fn remaining_secs(&self, now: Instant) -> u64 {
         let rem = self.remaining(now);
-        if rem.is_zero() {
-            0
-        } else {
-            (rem.as_millis() as u64).div_ceil(1000)
-        }
+        // Zero triggers a retry, even on the last sub-millisecond tick.
+        rem.as_secs() + u64::from(rem.subsec_nanos() != 0)
     }
 
     pub fn is_due(&self, now: Instant) -> bool {
@@ -458,7 +455,7 @@ impl View {
         self.settings = None;
         self.confirm_install = false;
         self.confirm_disconnect = None;
-        self.interrupted = None;
+        // Focus and fullscreen reset input without cancelling a pending retry.
         self.poor = false;
         self.poor_hinted = false;
         self.toasts.clear();
@@ -6360,6 +6357,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fullscreen_input_reset_preserves_retry_deadline_and_attempt() {
+        let mut view = View::default();
+        let now = Instant::now();
+        view.handle_interruption_at(now);
+        view.handle_interruption_at(now + Duration::from_secs(2));
+        let pending = view.interrupted.clone();
+        view.reset(&egui::Context::default(), None);
+        assert_eq!(view.interrupted, pending);
+    }
+
+    #[test]
     fn reconnect_state_transitions_countdown_and_attempts() {
         let mut view = View::default();
         let t0 = Instant::now();
@@ -6373,6 +6381,7 @@ pub(crate) mod tests {
         assert_eq!(s1.deadline, t0 + Duration::from_secs(2));
         assert_eq!(s1.remaining_secs(t0), 2);
         assert_eq!(s1.remaining_secs(t0 + Duration::from_millis(1500)), 1);
+        assert_eq!(s1.remaining_secs(s1.deadline - Duration::from_micros(1)), 1);
         assert_eq!(s1.remaining_secs(t0 + Duration::from_secs(2)), 0);
         assert!(s1.is_due(t0 + Duration::from_secs(2)));
 

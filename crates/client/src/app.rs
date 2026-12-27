@@ -827,9 +827,7 @@ impl ClientApp {
                 crate::keyboard::key_positions(false);
             }
             if self.view.interrupted.is_some() {
-                let interruption = self.view.interrupted.take();
                 self.view.reset(ctx, Some(live));
-                self.view.interrupted = interruption;
             }
             // A stop we asked for ends without a Terminated event.
             let ended = matches!(prog.step, Step::Ended { .. });
@@ -848,6 +846,7 @@ impl ClientApp {
                             &mut self.fullscreen_after,
                         );
                     }
+                    self.view.cancel_reconnect();
                     self.view.reset(ctx, Some(live));
                     *guard = None;
                 }
