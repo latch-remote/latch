@@ -40,10 +40,6 @@ $DestDir = Join-Path $env:LOCALAPPDATA "Latch"
 $OldDir = Join-Path $env:LOCALAPPDATA "BroLink"
 $DestExe = Join-Path $DestDir "latch-host.exe"
 $Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$LogonTaskName = "LatchHostLogon-$Me"
-$LogonTask = Get-ScheduledTask -ErrorAction Stop |
-    Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $LogonTaskName }
-$RestoreLogonTask = $LogonTask -and $LogonTask.State -ne 'Disabled'
 
 function Test-InstalledHostListening {
     foreach ($listener in Get-NetTCPConnection -LocalPort 47850 -State Listen -ErrorAction SilentlyContinue) {
@@ -54,24 +50,41 @@ function Test-InstalledHostListening {
     return $false
 }
 
-try {
+# Keep the watchdog paused until the replacement is in place, even when
+# the old copy was launched by Task Scheduler. Restore only a task we paused.
+function Invoke-LatchInstall([scriptblock]$Install) {
+    $LogonTaskName = "LatchHostLogon-$Me"
+    $LogonTask = Get-ScheduledTask -ErrorAction Stop |
+        Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $LogonTaskName }
+    $RestoreLogonTask = $LogonTask -and $LogonTask.State -ne 'Disabled'
     if ($RestoreLogonTask) {
         Disable-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' | Out-Null
     }
-
-    # A running service or panel holds the old exe open; stop them first.
     try {
-        $ControlHeaders = @{}
-        $ControlToken = Join-Path $DestDir 'local-control-token'
-        if (Test-Path -LiteralPath $ControlToken) {
-            $ControlHeaders['x-latch-local-control'] = (Get-Content -LiteralPath $ControlToken -Raw).Trim()
+        try {
+            $ControlHeaders = @{}
+            $ControlToken = Join-Path $DestDir 'local-control-token'
+            if (Test-Path -LiteralPath $ControlToken) {
+                $ControlHeaders['x-latch-local-control'] = (Get-Content -LiteralPath $ControlToken -Raw).Trim()
+            }
+            Invoke-RestMethod -Headers $ControlHeaders -Method Post -Uri "http://127.0.0.1:47850/v1/quit" -ContentType 'application/json' -Body '{}' -TimeoutSec 2 | Out-Null
+            # Only a successful quit belongs to the installer. A previous
+            # intentional Stop must survive a failed install with no host.
+            Remove-Item -LiteralPath (Join-Path $DestDir 'stopped-logon') -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 800
+        } catch {}
+        if ($LogonTask.State -eq 'Running') {
+            Stop-ScheduledTask -TaskName $LogonTaskName -TaskPath '\'
         }
-        Invoke-RestMethod -Headers $ControlHeaders -Method Post -Uri "http://127.0.0.1:47850/v1/quit" -ContentType 'application/json' -Body '{}' -TimeoutSec 2 | Out-Null
-        Start-Sleep -Milliseconds 800
-    } catch {}
-    if ($LogonTask) {
-        Stop-ScheduledTask -TaskName $LogonTaskName -TaskPath '\'
+        & $Install
+    } finally {
+        if ($RestoreLogonTask) {
+            Enable-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' | Out-Null
+        }
     }
+}
+
+Invoke-LatchInstall {
     # Only this user's host at the path being replaced: the secure-desktop
     # helper also runs as latch-host.exe, as SYSTEM from Program Files, and
     # stopping it unelevated fails with access denied. Each candidate is opened
@@ -226,8 +239,8 @@ public static class LatchInstallStop {
         try {
             $action = New-ScheduledTaskAction -Execute $DestExe -Argument "--background" -WorkingDirectory $DestDir
             # USERDOMAIN is not set in an SSH session; the token's own name is.
-            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-            $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+            $UserName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Limited
             $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 5
             Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
             Start-ScheduledTask -TaskName $TaskName
@@ -257,12 +270,5 @@ public static class LatchInstallStop {
         Start-Process -FilePath $DestExe -ArgumentList "--background" -WorkingDirectory $DestDir
     } else {
         Start-Process -FilePath $DestExe -WorkingDirectory $DestDir
-    }
-} finally {
-    # The installer's own quit marked this sign-in as stopped; a failed
-    # install must not keep the logon task from bringing the host back.
-    Remove-Item -LiteralPath (Join-Path $DestDir 'stopped-logon') -Force -ErrorAction SilentlyContinue
-    if ($RestoreLogonTask) {
-        Enable-ScheduledTask -TaskName $LogonTaskName -TaskPath '\' | Out-Null
     }
 }

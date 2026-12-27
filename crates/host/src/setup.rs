@@ -1089,13 +1089,27 @@ try {{
         Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false
     }}
     if (Get-LatchTasks) {{ throw 'A Latch startup task is still registered.' }}
+    if (Test-Path -LiteralPath $run) {{
+        $remaining = (Get-Item -LiteralPath $run).Property
+        if ('{run}' -in $remaining -or '{legacy_run}' -in $remaining) {{
+            throw 'A Latch Run value is still registered.'
+        }}
+    }}
 }} catch {{
     Write-Output "Could not remove Latch's login entries: $_"
     exit 1
 }}
 $ErrorActionPreference = 'Continue'
 Write-Output "Latch no longer starts when you sign in."
-try {{ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:{port}/v1/quit' -ContentType 'application/json' -Body '{{}}' -TimeoutSec 2 | Out-Null; Start-Sleep -Milliseconds 800 }} catch {{}}
+try {{
+    $headers = @{{}}
+    $token = Join-Path $env:LOCALAPPDATA 'Latch\{token_file}'
+    if (Test-Path -LiteralPath $token) {{
+        $headers['{token_header}'] = (Get-Content -LiteralPath $token -Raw -ErrorAction Stop).Trim()
+    }}
+    Invoke-RestMethod -Headers $headers -Method Post -Uri 'http://127.0.0.1:{port}/v1/quit' -ContentType 'application/json' -Body '{{}}' -TimeoutSec 2 | Out-Null
+    Start-Sleep -Milliseconds 800
+}} catch {{}}
 $session = (Get-Process -Id $PID).SessionId
 Get-Process latch-host, brolink-host -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {own_pid} -and $_.SessionId -eq $session }} | Stop-Process -Force -ErrorAction SilentlyContinue
 Write-Output "Stopped Latch."
@@ -1106,6 +1120,8 @@ Remove-Item -LiteralPath '{apps}' -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output "Removed the shortcuts and the entry in Settings > Apps."
 "#,
         port = CONTROL_PORT,
+        token_file = crate::local_control::FILE,
+        token_header = crate::local_control::HEADER,
         run = "LatchHost",
         legacy_run = crate::legacy::WINDOWS_RUN_VALUE,
         task = START_TASK,
@@ -1659,6 +1675,9 @@ mod tests {
         let verify = u.find("if (Get-LatchTasks)").unwrap();
         assert!(delete < verify && verify < stop);
         assert!(u.find("exit 1").unwrap() < stop);
+        assert!(u.find("A Latch Run value is still registered").unwrap() < stop);
+        assert!(u.contains(crate::local_control::HEADER));
+        assert!(u.contains(crate::local_control::FILE));
     }
 
     /// The logon task starts the service as the signed-in user, unelevated,
@@ -1715,20 +1734,36 @@ mod tests {
     }
 
     #[test]
-    fn installer_pauses_the_watchdog_and_checks_the_listener_path() {
+    fn installer_and_service_agree_on_the_scheduled_task_and_control_port() {
         let script = include_str!("../../../scripts/install-host.ps1");
-        assert!(script.contains(r#"$LogonTaskName = "LatchHostLogon-$Me""#));
-        let disable = script.find("Disable-ScheduledTask").unwrap();
-        let quit = script.find("/v1/quit").unwrap();
-        let copy = script.find("Copy-Item $Exe $DestExe").unwrap();
-        assert!(disable < quit && quit < copy);
-        let ready = script.find("if (Test-InstalledHostListening)").unwrap();
-        assert!(ready < script.find("Latch Host is running").unwrap());
-        assert!(script.contains("Get-NetTCPConnection -LocalPort 47850 -State Listen"));
-        assert!(script.contains("Get-Process -Id $listener.OwningProcess"));
-        assert!(script.contains("$owner.Path -eq $DestExe"));
-        let restore = script.rsplit_once("} finally {").unwrap().1;
-        assert!(restore.contains("Enable-ScheduledTask -TaskName $LogonTaskName"));
+        assert!(script.contains(&format!(r#"$LogonTaskName = "{LOGON_TASK}-$Me""#)));
+        assert!(script.contains(&format!(
+            "Get-NetTCPConnection -LocalPort {CONTROL_PORT} -State Listen"
+        )));
+        assert!(script.contains(crate::local_control::HEADER));
+        assert!(script.contains(crate::local_control::FILE));
+        assert!(script.contains("Invoke-LatchInstall {"));
+        assert!(
+            script.find("if (Test-InstalledHostListening)").unwrap()
+                < script.find("Latch Host is running").unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_restores_the_watchdog_even_after_a_failed_copy() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test-install-watchdog.ps1");
+        let result = powershell_command()
+            .args(["-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[cfg(windows)]
