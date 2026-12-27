@@ -2210,16 +2210,18 @@ struct DecodeQueue {
 }
 
 impl DecodeQueue {
-    fn trim(&mut self, now: Instant, max_age: Duration, dropped: &AtomicU64) {
-        let fresh = |at| now.saturating_duration_since(at) < max_age;
+    fn expired(&self, now: Instant, max_age: Duration) -> bool {
+        self.frames
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= max_age)
+    }
+
+    fn restart_at_keyframe(&mut self, now: Instant, max_age: Duration, dropped: &AtomicU64) {
         let len = self.frames.len();
-        if len <= DECODE_QUEUE && self.frames.front().is_none_or(|(_, at)| fresh(*at)) {
-            return;
-        }
         let discard = self
             .frames
             .iter()
-            .rposition(|(frame, at)| frame.keyframe && fresh(*at))
+            .rposition(|(frame, at)| frame.keyframe && now.saturating_duration_since(*at) < max_age)
             .filter(|&start| len - start <= DECODE_QUEUE)
             .unwrap_or(len);
         tracing::warn!(discard, "the decoder fell behind; restarting at a keyframe");
@@ -4226,7 +4228,9 @@ fn deliver_frame(
         return;
     }
     q.frames.push_back((frame, now));
-    q.trim(now, max_age, &inner.dropped);
+    if q.frames.len() > DECODE_QUEUE || q.expired(now, max_age) {
+        q.restart_at_keyframe(now, max_age, &inner.dropped);
+    }
     drop(q);
     inner.queue_cv.notify_one();
 }
@@ -4470,7 +4474,10 @@ fn decode(
                 if over() {
                     return;
                 }
-                q.trim(Instant::now(), max_age, &inner.dropped);
+                let now = Instant::now();
+                if q.expired(now, max_age) {
+                    q.restart_at_keyframe(now, max_age, &inner.dropped);
+                }
                 if let Some(next) = q.frames.pop_front() {
                     if q.want_keyframe && !next.0.keyframe {
                         inner.dropped.fetch_add(1, Ordering::Relaxed);
