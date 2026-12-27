@@ -564,7 +564,7 @@ impl Encoder {
                     let (mut bytes, keyframe) = self
                         .seq
                         .assemble(std::slice::from_raw_parts(bytes.cast(), length), || None)?;
-                    crate::bitstream::low_delay(Codec::Hevc, &mut bytes)?;
+                    crate::bitstream::low_delay(Codec::Hevc, &mut bytes);
                     return Ok(Some((bytes, keyframe)));
                 }
                 if code != 0 && code != AMF_REPEAT {

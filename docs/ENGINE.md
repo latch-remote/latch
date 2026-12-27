@@ -275,7 +275,9 @@ buffer compatible with the SPS reference count. It sets HEVC VPS/SPS
 sublayer reorder counts to zero and latency-increase-plus-one to one while
 retaining reference storage. Explicit nonzero reordering and any parse or
 validation failure preserve the entire original access unit and emit a
-rate-limited warning with the reason. VideoToolbox, MF, AMF, NVENC and
+warning at most once per reason every five seconds. The process-wide
+`parameter_set_pass_throughs()` counter includes suppressed warnings and
+excludes already-correct access units. VideoToolbox, MF, AMF, NVENC and
 VA-API output passes through this normalization. The Rust encoder already writes the
 H.264 restriction. POC, colour, timing, crop and scaling lists are preserved.
 

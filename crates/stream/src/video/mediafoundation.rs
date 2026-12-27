@@ -1194,8 +1194,8 @@ impl State {
         use latch_codec::bitstream::{low_delay, Format};
         self.progress.phase("normalize parameter sets");
         let bytes = match self.codec {
-            Codec::H264Baseline | Codec::H264High => low_delay(annexb, Format::H264)?,
-            Codec::Hevc => low_delay(annexb, Format::Hevc)?,
+            Codec::H264Baseline | Codec::H264High => low_delay(annexb, Format::H264),
+            Codec::Hevc => low_delay(annexb, Format::Hevc),
             Codec::Av1 => std::borrow::Cow::Borrowed(annexb),
         };
         self.decode_input_until(&bytes, time, deadline)
@@ -1507,7 +1507,7 @@ impl Drop for PanicDiagnostics {
 mod tests {
     use super::*;
     #[test]
-    fn only_valid_explicit_zero_ordering_requires_the_current_picture() -> Result<()> {
+    fn only_valid_explicit_zero_ordering_requires_the_current_picture() {
         use latch_codec::bitstream::{low_delay, Format};
         for (codec, format, bytes) in [
             (
@@ -1522,7 +1522,7 @@ mod tests {
             ),
         ] {
             let mut limits = [false; 2];
-            let fixed = low_delay(bytes, format)?;
+            let fixed = low_delay(bytes, format);
             assert!(expects_picture(codec, &mut limits, &fixed));
             let mut slices = Vec::new();
             for nal in latch_codec::h264::nal::nal_units(&fixed) {
@@ -1564,7 +1564,6 @@ mod tests {
             ),
             "a reordered stream keeps its decoder delay"
         );
-        Ok(())
     }
     #[test]
     fn installed_hardware_decoders_produce_visible_pixels() {
@@ -1624,7 +1623,7 @@ mod tests {
         for (index, unit) in units.into_iter().enumerate() {
             assert!(
                 matches!(
-                    latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)?,
+                    latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264),
                     std::borrow::Cow::Borrowed(_)
                 ),
                 "Linux software SPS already declares zero reordering"
@@ -1818,7 +1817,7 @@ mod tests {
         let units = latch_codec::h264::nal::access_units(bytes);
         for (index, unit) in units.iter().enumerate() {
             assert_eq!(
-                latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)?
+                latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)
                     .as_ref(),
                 *unit
             );
@@ -1968,7 +1967,7 @@ mod tests {
             let mut calls = Vec::new();
             for (index, bytes) in units.into_iter().enumerate() {
                 let fixed =
-                    latch_codec::bitstream::low_delay(bytes, latch_codec::bitstream::Format::H264)?;
+                    latch_codec::bitstream::low_delay(bytes, latch_codec::bitstream::Format::H264);
                 let pictures = if patch {
                     state.decode(bytes, index as i64 * 166667)?
                 } else {
