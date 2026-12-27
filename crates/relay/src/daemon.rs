@@ -172,6 +172,10 @@ struct Rate {
 enum Phase {
     Request,
     ReplyAndClose,
+    // Until the grant flushes, this connection owns the reservation.
+    GrantReply {
+        session: usize,
+    },
     Waiting {
         session: usize,
         role: usize,
@@ -186,7 +190,9 @@ enum Phase {
 impl Phase {
     fn session(self) -> Option<usize> {
         match self {
-            Self::Waiting { session, .. } | Self::Attached { session, .. } => Some(session),
+            Self::GrantReply { session }
+            | Self::Waiting { session, .. }
+            | Self::Attached { session, .. } => Some(session),
             _ => None,
         }
     }
@@ -196,6 +202,17 @@ struct Connection {
     ip: IpAddr,
     opened: Instant,
     phase: Phase,
+}
+impl Connection {
+    fn check_setup(&self, timeout: Duration) -> io::Result<()> {
+        if !matches!(self.phase, Phase::Attached { .. }) && self.opened.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "relay handshake deadline expired",
+            ));
+        }
+        Ok(())
+    }
 }
 struct Session {
     grant: Grant,
@@ -310,6 +327,7 @@ impl Daemon {
             if let Some(probe) = &mut self.probe {
                 probe.poll();
             }
+            self.expire_sessions(Instant::now());
             self.accept()?;
             for index in 0..self.connections.len() {
                 if self.connections[index].is_none() {
@@ -321,16 +339,6 @@ impl Daemon {
             }
             self.quota.check()?;
             self.pair_waiting();
-            for index in 0..self.sessions.len() {
-                let expired = self.sessions[index].as_ref().is_some_and(|s| {
-                    s.created.elapsed() >= self.config.limits.session_lifetime
-                        || s.bytes >= self.config.limits.session_bytes
-                        || (Instant::now() >= s.attach_until && s.used != [3, 3])
-                });
-                if expired {
-                    self.remove_session(index);
-                }
-            }
             self.metrics
                 .quota_reserved_bytes
                 .store(self.quota.reserved(), Ordering::Relaxed);
@@ -349,6 +357,18 @@ impl Daemon {
         self.metrics.active_connections.store(0, Ordering::Relaxed);
         self.metrics.active_sessions.store(0, Ordering::Relaxed);
         Ok(())
+    }
+    fn expire_sessions(&mut self, now: Instant) {
+        for index in 0..self.sessions.len() {
+            let expired = self.sessions[index].as_ref().is_some_and(|s| {
+                now >= s.created + self.config.limits.session_lifetime
+                    || s.bytes >= self.config.limits.session_bytes
+                    || (now >= s.attach_until && s.used != [3, 3])
+            });
+            if expired {
+                self.remove_session(index);
+            }
+        }
     }
     fn wait(&self, wake: &crate::readiness::Wake, housekeeping: Duration) -> io::Result<()> {
         let mut sockets = vec![latch_proto::transport::SocketInterest {
@@ -453,7 +473,7 @@ impl Daemon {
         let (phase, role, lane) = match phase {
             None => ("admission", "none", "none"),
             Some(Phase::Request) => ("request", "none", "none"),
-            Some(Phase::ReplyAndClose) => ("reply", "none", "none"),
+            Some(Phase::ReplyAndClose | Phase::GrantReply { .. }) => ("reply", "none", "none"),
             Some(Phase::Waiting { role, lane, .. }) => {
                 ("waiting", role_name(role), lane_name(lane))
             }
@@ -469,15 +489,18 @@ impl Daemon {
         );
     }
     fn rate_allowed(&mut self, ip: IpAddr) -> bool {
-        if self.rate_start.elapsed() >= Duration::from_secs(60) {
-            self.rate_start = Instant::now();
+        self.rate_allowed_at(ip, Instant::now())
+    }
+    fn rate_allowed_at(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now.duration_since(self.rate_start) >= Duration::from_secs(60) {
+            self.rate_start = now;
             self.accepts = 0;
         }
         if self.accepts >= self.config.limits.accepts_per_minute {
             return false;
         }
         self.rates
-            .retain(|r| r.start.elapsed() < Duration::from_secs(60));
+            .retain(|r| now.duration_since(r.start) < Duration::from_secs(60));
         if let Some(r) = self.rates.iter_mut().find(|r| r.ip == ip) {
             if r.accepts >= self.config.limits.accepts_per_ip_per_minute {
                 return false;
@@ -500,7 +523,7 @@ impl Daemon {
         self.accepts += 1;
         self.rates.push(Rate {
             ip,
-            start: Instant::now(),
+            start: now,
             accepts: 1,
         });
         true
@@ -573,6 +596,7 @@ impl Daemon {
     }
     fn step(&mut self, index: usize) -> io::Result<()> {
         let conn = self.connections[index].as_mut().unwrap();
+        conn.check_setup(self.config.limits.handshake_timeout)?;
         if let Some(session) = conn.phase.session() {
             let s = self.sessions[session].as_ref().ok_or_else(denied)?;
             if s.bytes
@@ -616,14 +640,7 @@ impl Daemon {
             self.config.limits.stall_timeout,
             self.config.limits.idle_timeout,
         )?;
-        if !matches!(conn.phase, Phase::Attached { .. })
-            && conn.opened.elapsed() >= self.config.limits.handshake_timeout
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "relay handshake deadline expired",
-            ));
-        }
+        conn.check_setup(self.config.limits.handshake_timeout)?;
         let phase = conn.phase;
         match phase {
             Phase::Request => {
@@ -638,8 +655,10 @@ impl Daemon {
                     }
                 }
             }
-            Phase::ReplyAndClose => {
+            Phase::ReplyAndClose | Phase::GrantReply { .. } => {
                 if conn.socket.idle_write() {
+                    // Successful delivery transfers the reservation to the ticket holders.
+                    conn.phase = Phase::ReplyAndClose;
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
             }
@@ -731,7 +750,7 @@ impl Daemon {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         connection.socket.queue(&grant.encode())?;
-        connection.phase = Phase::ReplyAndClose;
+        connection.phase = Phase::GrantReply { session: slot };
         self.sessions[slot] = Some(Session {
             grant,
             ip,
@@ -772,9 +791,12 @@ impl Daemon {
         Ok(())
     }
     fn pair_waiting(&mut self) {
-        for session in self.sessions.iter().flatten() {
-            for lane in 0..2 {
-                let (Some(a), Some(b)) = (session.lanes[0][lane], session.lanes[1][lane]) else {
+        'sessions: for session in 0..self.sessions.len() {
+            let Some([host, viewer]) = self.sessions[session].as_ref().map(|s| s.lanes) else {
+                continue;
+            };
+            for (lane, pair) in host.into_iter().zip(viewer).enumerate() {
+                let (Some(a), Some(b)) = pair else {
                     continue;
                 };
                 let can_pair = [a, b].iter().all(|i| {
@@ -785,22 +807,22 @@ impl Daemon {
                 if !can_pair {
                     continue;
                 }
-                for index in [a, b] {
+                // Neither reply can reach the wire until the next pump. Retire
+                // both endpoints if either side cannot commit to the pairing.
+                for (role, index) in [a, b].into_iter().enumerate() {
                     let c = self.connections[index].as_mut().unwrap();
-                    if let Phase::Waiting {
+                    if let Err(error) = c
+                        .check_setup(self.config.limits.handshake_timeout)
+                        .and_then(|()| c.socket.queue(&[3]))
+                    {
+                        self.connection_error(index, &error);
+                        continue 'sessions;
+                    }
+                    c.phase = Phase::Attached {
                         session,
                         role,
                         lane,
-                    } = c.phase
-                    {
-                        if c.socket.queue(&[3]).is_ok() {
-                            c.phase = Phase::Attached {
-                                session,
-                                role,
-                                lane,
-                            };
-                        }
-                    }
+                    };
                 }
             }
         }
@@ -813,9 +835,11 @@ impl Daemon {
         }
     }
     fn remove_session(&mut self, index: usize) {
-        if let Some(session) = self.sessions[index].take() {
-            for connection in session.lanes.into_iter().flatten().flatten() {
-                self.connections[connection] = None;
+        self.sessions[index] = None;
+        // Include a still-pending grant reply as well as waiting and attached lanes.
+        for slot in &mut self.connections {
+            if slot.as_ref().and_then(|c| c.phase.session()) == Some(index) {
+                *slot = None;
             }
         }
     }
@@ -1020,6 +1044,57 @@ mod tests {
         }
     }
     #[test]
+    fn source_window_survives_global_reset_until_its_own_boundary() {
+        let (mut daemon, path) = test_daemon();
+        daemon.config.limits.accepts_per_ip_per_minute = 1;
+        daemon.config.limits.accepts_per_minute = 1;
+        let a = "192.0.2.1".parse().unwrap();
+        let b = "192.0.2.2".parse().unwrap();
+        let start = daemon.rate_start;
+        assert!(daemon.rate_allowed_at(a, start + Duration::from_secs(1)));
+        assert!(!daemon.rate_allowed_at(b, start + Duration::from_secs(59)));
+        assert!(!daemon.rate_allowed_at(a, start + Duration::from_secs(60)));
+        assert_eq!(daemon.accepts, 0);
+        assert!(daemon.rate_allowed_at(a, start + Duration::from_secs(61)));
+        drop(daemon);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_undelivered_grant_releases_its_slot_on_timeout_or_expiry() {
+        let (mut daemon, path) = test_daemon();
+        daemon.config.limits.sessions_per_ip = 1;
+        let mut clients = Vec::new();
+        for attempt in 0..3 {
+            clients.push(std::net::TcpStream::connect(daemon.local_addr().unwrap()).unwrap());
+            accept_until(&mut daemon, 1);
+            // Start at the grant write boundary without racing real network I/O.
+            let conn = daemon.connections[0].as_mut().unwrap();
+            conn.socket.carrier = crate::carrier::State::Native;
+            daemon.create(0).unwrap();
+            assert!(daemon.sessions[0].is_some());
+            match attempt {
+                0 => {
+                    daemon.connections[0].as_mut().unwrap().opened =
+                        Instant::now() - daemon.config.limits.handshake_timeout;
+                    let error = daemon.step(0).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    daemon.connection_error(0, &error);
+                }
+                1 => {
+                    let expires = daemon.sessions[0].as_ref().unwrap().attach_until;
+                    daemon.expire_sessions(expires);
+                }
+                _ => daemon.connection_error(0, &io::ErrorKind::BrokenPipe.into()),
+            }
+            assert!(daemon.connections.iter().all(Option::is_none));
+            assert!(daemon.sessions.iter().all(Option::is_none));
+        }
+        drop(daemon);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rotating_ipv6_subnets_still_obey_global_admission() {
         let (mut daemon, path) = test_daemon();
         daemon.config.limits.max_rate_entries = 2;
@@ -1164,8 +1239,7 @@ mod tests {
         assert_eq!(error_category(&io::Error::other("secret")), "io_error");
     }
 
-    #[test]
-    fn pairing_role_capabilities_are_single_use_per_lane() {
+    fn test_session() -> Session {
         let a = Attachment {
             id: [1; 32],
             tickets: [[2; 32], [4; 32]],
@@ -1179,7 +1253,7 @@ mod tests {
             role: Role::Viewer,
             ..a.clone()
         };
-        let mut session = Session {
+        Session {
             grant: Grant { host: a, viewer: b },
             ip: "127.0.0.1".parse().unwrap(),
             created: Instant::now(),
@@ -1187,7 +1261,57 @@ mod tests {
             used: [0, 0],
             lanes: [[None; 2]; 2],
             bytes: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn every_four_claim_sequence_matches_a_set_of_used_role_lane_pairs() {
+        // All 4^4 orders, including duplicates and every complete permutation.
+        for mut order in 0..256 {
+            let mut session = test_session();
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..4 {
+                let role = order % 2;
+                let lane = (order / 2) % 2;
+                order /= 4;
+                let ticket = [2 + role as u8 + 2 * lane as u8; 32];
+                assert_eq!(
+                    session.claim(&ticket, role, lane).is_ok(),
+                    seen.insert((role, lane))
+                );
+                assert_eq!(session.used == [3, 3], seen.len() == 4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_pair_reply_releases_both_waiters_and_preserves_other_sessions() {
+        let (mut daemon, path) = test_daemon();
+        let addr = daemon.local_addr().unwrap();
+        let clients = [
+            std::net::TcpStream::connect(addr).unwrap(),
+            std::net::TcpStream::connect(addr).unwrap(),
+        ];
+        accept_until(&mut daemon, 2);
+        let session = test_session();
+        let host = session.grant.host.request(crate::Lane::Video);
+        let viewer = session.grant.viewer.request(crate::Lane::Video);
+        daemon.sessions[0] = Some(session);
+        daemon.sessions[1] = Some(test_session());
+        daemon.attach(1, &viewer).unwrap();
+        daemon.attach(0, &host).unwrap();
+        // The first reply queues while the second carrier is still unavailable.
+        daemon.connections[0].as_mut().unwrap().socket.carrier = crate::carrier::State::Native;
+        daemon.pair_waiting();
+        assert!(daemon.sessions[0].is_none() && daemon.sessions[1].is_some());
+        assert!(daemon.connections.iter().all(Option::is_none));
+        drop((daemon, clients));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pairing_role_capabilities_are_single_use_per_lane() {
+        let mut session = test_session();
         assert!(session.claim(&[3; 32], 0, 0).is_err());
         session.claim(&[2; 32], 0, 0).unwrap();
         assert!(session.claim(&[2; 32], 0, 0).is_err());

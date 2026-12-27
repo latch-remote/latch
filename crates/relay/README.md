@@ -276,8 +276,10 @@ four sessions and byte quotas still bound total daemon load.
 Admission is an anonymous bounded pilot with separate random server-issued host
 and viewer capabilities. Each role carries independent single-use priority and
 video tickets, bound to that role and lane.
-Invalid or duplicate attach requests fail. Losing any attached lane closes the
-entire session. Grant metadata occupies fixed session slots. Certificates,
+Invalid or duplicate attach requests fail. An unsuccessful grant write releases
+its reserved slot. Losing a waiting or attached lane closes the entire session,
+including when the peer sends a TLS close notification but leaves TCP open.
+Grant metadata occupies fixed session slots. Certificates,
 configuration files, handshake work, record lengths and rate metadata are bounded.
 TLS session caches and resumption tickets are disabled on the daemon.
 
