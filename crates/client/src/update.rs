@@ -22,6 +22,7 @@ use latch_ui::Tone;
 use parking_lot::Mutex;
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,6 +67,63 @@ pub struct State {
     pub deferred: BTreeMap<String, u32>,
 }
 
+impl State {
+    // A refresh may withdraw a release or replace just its Mac archive.
+    // Never install under the previous download's ready notice.
+    fn set_release(&mut self, release: Option<Release>) {
+        if self.release != release && self.ready.take().is_some() {
+            self.notice = None;
+        }
+        self.latest = release.as_ref().map(|r| r.version.clone());
+        self.release = release;
+    }
+
+    fn disabled(&mut self) -> bool {
+        let changed = self.notice.is_some() || self.release.is_some() || self.message != OFF;
+        self.set_release(None);
+        self.notice = None;
+        self.message = OFF.into();
+        changed
+    }
+}
+
+const OFF: &str = "Off. This app and the PCs stay on their current versions.";
+
+#[derive(Debug)]
+struct UpdateNotice(&'static str);
+
+impl std::fmt::Display for UpdateNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn update_problem(error: &anyhow::Error) -> &'static str {
+    if let Some(notice) = error.downcast_ref::<UpdateNotice>() {
+        return notice.0;
+    }
+    use std::io::ErrorKind;
+    if error.is::<Unusable>() {
+        return "The app failed verification. Wait for a new release.";
+    }
+    if let Some(e) = error.downcast_ref::<std::io::Error>() {
+        match e.kind() {
+            ErrorKind::PermissionDenied => {
+                return "Check write access to the app and update folder."
+            }
+            ErrorKind::StorageFull => return "Free up disk space and try again.",
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+                return "The download timed out. Try again."
+            }
+            _ => {}
+        }
+    }
+    if is_transient(error) {
+        return "The connection was interrupted. Try again.";
+    }
+    "Check the release page and try again."
+}
+
 /// How long to wait before sending a host the same version again, after
 /// `deferred` pushes in a row were turned down for a running stream:
 /// [`PUSH_GRACE`], doubling up to an hour.
@@ -85,10 +143,16 @@ pub fn spawn(
         let _ = discovery;
         return;
     }
-    clean_old_stages();
+    if let (Some(bundle), Ok(stage)) = (bundle_path(), std::env::var("LATCH_UPDATE_STAGE")) {
+        if let Err(e) = clean_stage(&bundle, &stage) {
+            tracing::warn!(
+                "could not remove the previous app after updating ({:?})",
+                e.kind()
+            );
+        }
+    }
     std::thread::spawn(move || {
         let mut next = Instant::now() + FIRST_CHECK;
-        let mut release: Option<Release> = None;
         // The last self-update that failed. It is not tried again on every
         // tick, and one that can only fail the same way not until the
         // release changes; the PCs get theirs meanwhile either way.
@@ -97,9 +161,8 @@ pub fn spawn(
             std::thread::sleep(TICK);
             let cfg = ClientConfig::load();
             if !cfg.auto_update {
-                let mut st = state.lock();
-                st.message = "Off. This app and the PCs stay on their current versions.".into();
-                if st.notice.take().is_some() {
+                next = Instant::now();
+                if state.lock().disabled() {
                     ctx.request_repaint();
                 }
                 continue;
@@ -112,26 +175,28 @@ pub fn spawn(
                         next = Instant::now() + CHECK_EVERY;
                         let mut st = state.lock();
                         st.checked = Some(Instant::now());
-                        st.latest = Some(r.version.clone());
-                        st.release = Some(r.clone());
+
                         st.message = if r.is_newer_than(&update::current()) {
                             format!("Latch {} is available.", r.version)
                         } else {
                             format!("Up to date (v{}).", update::current())
                         };
-                        release = Some(r);
+                        st.set_release(Some(r));
                     }
                     Err(e) => {
                         next = Instant::now() + RETRY_AFTER;
                         let mut st = state.lock();
                         st.checked = Some(Instant::now());
-                        st.message = format!("Could not check for updates: {e}.");
-                        tracing::warn!("update check: {e:#}");
+                        st.set_release(None);
+                        st.message = format!("Could not check for updates. {}", update_problem(&e));
+                        tracing::warn!("{}", st.message);
                     }
                 }
                 ctx.request_repaint();
             }
-            let Some(rel) = release.clone() else { continue };
+            let Some(rel) = state.lock().release.clone() else {
+                continue;
+            };
             let rel = &rel;
 
             // This app first.
@@ -158,13 +223,22 @@ pub fn spawn(
                         );
                     }
                     Err(e) => {
-                        state.lock().message =
-                            format!("Could not update this Mac to Latch {}: {e:#}.", rel.version);
-                        tracing::warn!("self-update: {e:#}");
+                        state.lock().message = format!(
+                            "Could not prepare Latch {}. {}",
+                            rel.version,
+                            update_problem(&e)
+                        );
+                        tracing::warn!("could not prepare Mac update. {}", update_problem(&e));
                         self_failed = Some(SelfFailure::new(rel, &e, Instant::now()));
                     }
                 }
                 ctx.request_repaint();
+            }
+            if !ClientConfig::load().auto_update {
+                state.lock().disabled();
+                next = Instant::now();
+                ctx.request_repaint();
+                continue;
             }
             let ready = state.lock().ready.clone();
             if let Some(v) = ready {
@@ -182,33 +256,19 @@ pub fn spawn(
                     }
                 };
                 if idle {
-                    let bundle = bundle_path();
-                    match (bundle, install_self(rel)) {
-                        (Some(bundle), Ok(staged)) => {
-                            if let Err(e) = relaunch(&bundle, &staged.parked, &staged.stage) {
-                                let mut st = state.lock();
-                                st.ready = None;
-                                st.notice = None;
-                                st.message = format!("Could not install Latch {v}: {e:#}.");
-                                tracing::error!("self-update: {e:#}");
-                                progress.lock().updating = false;
-                                self_failed = Some(SelfFailure::new(rel, &e, Instant::now()));
-                            }
-                        }
-                        (None, Ok(_)) => {
-                            tracing::error!("self-update: not running from an app bundle");
-                            progress.lock().updating = false;
-                        }
-                        (_, Err(e)) => {
+                    if let Err(e) = install_self(rel) {
+                        let message =
+                            format!("Could not install Latch {v}. {}", update_problem(&e));
+                        tracing::error!("{message}");
+                        {
                             let mut st = state.lock();
                             st.ready = None;
-                            st.notice = None;
-                            st.message = format!("Could not install Latch {v}: {e:#}.");
-                            tracing::error!("self-update: {e:#}");
-                            progress.lock().updating = false;
-                            self_failed = Some(SelfFailure::new(rel, &e, Instant::now()));
+                            st.notice = Some((Tone::Danger, message.clone()));
+                            st.message = message;
                         }
+                        self_failed = Some(SelfFailure::new(rel, &e, Instant::now()));
                     }
+                    progress.lock().updating = false;
                     ctx.request_repaint();
                 }
             }
@@ -275,10 +335,13 @@ pub fn spawn(
                             rel.version, pc.name
                         );
                         st.notice = Some((Tone::Warning, st.message.clone()));
-                        tracing::warn!("{} rolled back host {}", pc.name, rel.version);
+                        tracing::warn!("a host rolled back its update");
                         ctx.request_repaint();
                         continue;
                     }
+                }
+                if !ClientConfig::load().auto_update {
+                    break;
                 }
                 let outcome = push_host(rel, ip);
                 let mut st = state.lock();
@@ -295,7 +358,7 @@ pub fn spawn(
                             rel.version, pc.name
                         );
                         st.notice = Some((Tone::Info, st.message.clone()));
-                        tracing::info!("sent host {} to {} ({ip})", rel.version, pc.name);
+                        tracing::info!("host accepted the update");
                     }
                     Err(e) if is_deferred(&e) => {
                         // A host older than the `viewer` status field says so
@@ -306,12 +369,13 @@ pub fn spawn(
                             rel.version, pc.name
                         );
                         st.notice = Some((Tone::Info, st.message.clone()));
-                        tracing::info!("host update for {} deferred: {e:#}", pc.name);
+                        tracing::info!("host update deferred during a stream");
                     }
                     Err(e) => {
-                        st.message = format!("Could not update {}: {e}.", pc.name);
+                        st.message =
+                            format!("Could not update {}. {}", pc.name, update_problem(&e));
                         st.notice = Some((Tone::Danger, st.message.clone()));
-                        tracing::warn!("host update for {}: {e:#}", pc.name);
+                        tracing::warn!("host update failed. {}", update_problem(&e));
                     }
                 }
                 ctx.request_repaint();
@@ -364,7 +428,7 @@ fn prune_updates(root: &std::path::Path, keep: &str) {
     old.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, path) in old.into_iter().skip(1) {
         if let Err(e) = std::fs::remove_dir_all(&path) {
-            tracing::warn!("could not prune update cache {}: {e}", path.display());
+            tracing::warn!("could not prune update cache ({:?})", e.kind());
         }
     }
 }
@@ -561,6 +625,11 @@ fn spawn_desktop(
             std::thread::sleep(TICK);
             let cfg = ClientConfig::load();
             if !cfg.auto_update {
+                pending = None;
+                next = Instant::now();
+                if state.lock().disabled() {
+                    ctx.request_repaint();
+                }
                 continue;
             }
             #[cfg(target_os = "linux")]
@@ -658,7 +727,10 @@ fn spawn_desktop(
                         pending = None;
                         let mut st = state.lock();
                         st.checked = Some(Instant::now());
-                        st.message = format!("Could not check for updates: {e:#}");
+                        st.set_release(None);
+                        st.notice = None;
+                        st.message = format!("Could not check for updates. {}", update_problem(&e));
+                        tracing::warn!("{}", st.message);
                     }
                 }
                 ctx.request_repaint();
@@ -746,13 +818,15 @@ fn spawn_desktop(
                     };
                     #[cfg(not(target_os = "linux"))]
                     let bytes = {
-                        let path = fetch_asset(rel, HOST_EXE)?;
-                        let bytes = std::fs::read(path)?;
+                        let bytes = host_exe(rel)?;
                         update::verify_host(rel, &rel.version, &bytes)?;
                         bytes
                     };
                     // The service independently authenticates the same bytes and serializes
                     // installation with incoming streams and peer pushes.
+                    if !ClientConfig::load().auto_update {
+                        return Ok(false);
+                    }
                     send_host(
                         Ipv4Addr::LOCALHOST,
                         &rel.version.to_string(),
@@ -800,7 +874,10 @@ fn spawn_desktop(
                         pending = None;
                     }
                     Err(e) => {
-                        state.lock().message = format!("Could not update this PC: {e:#}");
+                        let mut st = state.lock();
+                        st.message = format!("Could not update this PC. {}", update_problem(&e));
+                        st.notice = Some((Tone::Danger, st.message.clone()));
+                        tracing::warn!("{}", st.message);
                         #[cfg(target_os = "linux")]
                         {
                             next =
@@ -822,16 +899,17 @@ fn spawn_desktop(
 
 /// Recheck cached assets before using them: an interrupted download or a
 /// modified cache must never become an executable update.
-fn fetch_asset(rel: &Release, name: &str) -> Result<PathBuf> {
+fn fetch_asset(rel: &Release, name: &str) -> Result<File> {
     let asset = rel
         .asset(name)
         .ok_or_else(|| anyhow!("release {} has no {name}", rel.tag))?;
     update::require_digest(asset)?;
     let dest = updates_dir(rel)?.join(name);
-    if update::verify_asset(asset, &dest).is_err() {
-        update::download(asset, None, &dest)?;
+    if let Ok(file) = update::verified_file(asset, &dest) {
+        return Ok(file);
     }
-    Ok(dest)
+    update::download(asset, None, &dest)?;
+    update::verified_file(asset, &dest)
 }
 
 /// The `.app` this executable runs from, when it does.
@@ -848,10 +926,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<String> {
         .output()
         .with_context(|| cmd.to_string())?;
     if !out.status.success() {
-        bail!(
-            "{cmd} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("{cmd} failed ({})", out.status);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -915,40 +990,33 @@ fn prepare_self(rel: &Release) -> Result<Option<Version>> {
         return Err(anyhow!("release {} has no {MAC_ASSET}", rel.tag).context(Unusable));
     }
     let tarball = fetch_asset(rel, MAC_ASSET)?;
-    match prepare_in(&updates_dir(rel)?.join("unpacked"), &tarball, &rel.version) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) => {
-            // It matched the manifest's digest, so fetching it again would bring
-            // the same bytes.
-            let _ = std::fs::remove_file(&tarball);
-            Err(e.context(Unusable))
-        }
-    }
+    let scratch = updates_dir(rel)?.join(format!("unpacked-{:016x}", rand::random::<u64>()));
+    prepare_in(&scratch, tarball, &rel.version).map(Some)
 }
 
-/// Unpack `tarball` into an emptied `unpacked` and check the app in it,
-/// then empty it again: an unpacked copy is never kept to be trusted later
-/// (the install unpacks the tarball afresh).
-fn prepare_in(unpacked: &Path, tarball: &Path, want: &Version) -> Result<Version> {
-    let _ = std::fs::remove_dir_all(unpacked);
-    std::fs::create_dir_all(unpacked)?;
-    let checked = unpack_app(tarball, unpacked).and_then(|app| verify_app(&app, want));
+/// A concurrent window may be checking the same asset. Only clean up a
+/// directory we created, and keep transient unpack failures retryable.
+fn prepare_in(unpacked: &Path, tarball: File, want: &Version) -> Result<Version> {
+    std::fs::create_dir(unpacked)?;
+    let checked =
+        unpack_app(tarball, unpacked).and_then(|app| verify_app(&app, want).context(Unusable));
     let _ = std::fs::remove_dir_all(unpacked);
     checked
 }
 
-/// Extract `Latch.app`, and nothing else in the archive, into `dir`.
-fn unpack_app(tarball: &Path, dir: &Path) -> Result<PathBuf> {
-    run(
-        "/usr/bin/tar",
-        &[
-            "xzf",
-            &tarball.display().to_string(),
-            "-C",
-            &dir.display().to_string(),
-            "Latch.app",
-        ],
-    )?;
+/// Read from the verified handle even if the download cache changes.
+fn unpack_app(tarball: File, dir: &Path) -> Result<PathBuf> {
+    let output = std::process::Command::new("/usr/bin/tar")
+        .args(["xzf", "-", "-C"])
+        .arg(dir)
+        .arg("Latch.app")
+        .stdin(tarball)
+        .output()
+        .context("start the archive reader")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "could not unpack the downloaded app"
+    );
     Ok(dir.join("Latch.app"))
 }
 
@@ -984,19 +1052,29 @@ struct StagedUpdate {
     parked: std::path::PathBuf,
 }
 
-fn clean_old_stages() {
-    if let Some(bundle) = bundle_path() {
-        if let Some(parent) = bundle.parent() {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with(".latch-update-") {
-                        let _ = std::fs::remove_dir_all(entry.path());
-                    }
-                }
-            }
-        }
+// Only the relaunch that owns this backup can retire it. Other windows
+// may be staging an update, or keeping the only copy after a failed swap.
+fn clean_stage(bundle: &Path, name: &str) -> std::io::Result<()> {
+    let Some(parent) = bundle.parent() else {
+        return Ok(());
+    };
+    if !name
+        .strip_prefix(".latch-update-")
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(());
     }
+    let stage = parent.join(name);
+    if !stage.symlink_metadata()?.is_dir() || stage.join("Latch.app").exists() {
+        return Ok(());
+    }
+    let receipt = stage.join("installed-version");
+    if std::fs::read_to_string(&receipt)? != env!("CARGO_PKG_VERSION") {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(stage.join("previous.app"))?;
+    std::fs::remove_file(receipt)?;
+    std::fs::remove_dir(stage)
 }
 
 /// Move the new app over this one. The release's tarball is checked
@@ -1005,28 +1083,36 @@ fn clean_old_stages() {
 /// this app and checked there: what was checked is exactly what goes in.
 /// macOS keeps the running executable alive across the rename, so the swap
 /// is safe while we are still up.
-fn install_self(rel: &Release) -> Result<StagedUpdate> {
+fn install_self(rel: &Release) -> Result<()> {
     let bundle = bundle_path().ok_or_else(|| anyhow!("not running from an app bundle"))?;
     let tarball = fetch_asset(rel, MAC_ASSET)?;
-    let staged = replace_bundle(&bundle, &tarball, |tarball, staged| {
-        stage_from(tarball, staged, &rel.version)
+    let staged = replace_bundle(&bundle, |staged| {
+        stage_from(tarball, staged, &rel.version)?;
+        if !ClientConfig::load().auto_update {
+            return Err(anyhow!(UpdateNotice("Automatic updates were turned off.")));
+        }
+        std::fs::write(
+            staged.with_file_name("installed-version"),
+            rel.version.to_string(),
+        )?;
+        Ok(())
     })?;
     let _ = run(
         "/usr/bin/xattr",
         &["-dr", "com.apple.quarantine", &bundle.display().to_string()],
     );
-    Ok(staged)
+    relaunch(&bundle, &staged.parked, &staged.stage)
 }
 
 /// Unpack the app from `tarball` as `staged` (`Latch.app` in a fresh
 /// staging folder) and check it where it lies.
-fn stage_from(tarball: &Path, staged: &Path, want: &Version) -> Result<()> {
+fn stage_from(tarball: File, staged: &Path, want: &Version) -> Result<()> {
     let dir = staged
         .parent()
         .ok_or_else(|| anyhow!("the staging folder has no parent"))?;
     let app = unpack_app(tarball, dir)?;
     anyhow::ensure!(app == staged, "unpacked to {}", app.display());
-    verify_app(&app, want).map(|_| ())
+    verify_app(&app, want).context(Unusable).map(|_| ())
 }
 
 /// Stage on the destination volume before moving the running app. A failed
@@ -1034,8 +1120,7 @@ fn stage_from(tarball: &Path, staged: &Path, want: &Version) -> Result<()> {
 /// are both same-volume renames.
 fn replace_bundle(
     bundle: &std::path::Path,
-    new: &std::path::Path,
-    copy: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<()>,
+    copy: impl FnOnce(&std::path::Path) -> Result<()>,
 ) -> Result<StagedUpdate> {
     let parent = bundle
         .parent()
@@ -1045,21 +1130,16 @@ fn replace_bundle(
     let staged = stage.join("Latch.app");
     let parked = stage.join("previous.app");
     let outcome = (|| -> Result<()> {
-        copy(new, &staged).context("stage the new app")?;
+        copy(&staged).context("stage the new app")?;
         std::fs::rename(bundle, &parked).context("move the current app aside")?;
         if let Err(e) = std::fs::rename(&staged, bundle) {
-            std::fs::rename(&parked, bundle).with_context(|| {
-                format!(
-                    "restore the previous app; backup remains at {}",
-                    parked.display()
-                )
-            })?;
+            std::fs::rename(&parked, bundle).context("could not restore the previous app")?;
             return Err(e).context("put the new app in place");
         }
         Ok(())
     })();
     if outcome.is_err() {
-        if !parked.exists() {
+        if matches!(parked.try_exists(), Ok(false)) {
             let _ = std::fs::remove_dir_all(&stage);
         }
         outcome?;
@@ -1087,7 +1167,7 @@ fn rollback(bundle: &std::path::Path, parked: &std::path::Path) -> Result<()> {
 fn perform_relaunch(
     bundle: &std::path::Path,
     parked: &std::path::Path,
-    _stage: &std::path::Path,
+    stage: &std::path::Path,
     mut command: std::process::Command,
 ) -> Result<()> {
     match command
@@ -1097,9 +1177,15 @@ fn perform_relaunch(
         .spawn()
     {
         Ok(_) => Ok(()),
-        Err(e) => {
-            rollback(bundle, parked).context("relaunch failed and rollback failed")?;
-            Err(anyhow!("spawn relaunch command: {e}"))
+        Err(_) => {
+            rollback(bundle, parked).context(UpdateNotice(
+                "Relaunch and rollback failed. Reinstall Latch from the release page.",
+            ))?;
+            let _ = std::fs::remove_file(stage.join("installed-version"));
+            let _ = std::fs::remove_dir(stage);
+            Err(anyhow!(UpdateNotice(
+                "Relaunch failed. The previous app was restored."
+            )))
         }
     }
 }
@@ -1133,7 +1219,16 @@ fn relaunch_command(
     // backup. A failed restore keeps the new bundle launchable as well.
     command.args([
         "-c",
-        "sleep 1 && if /usr/bin/open \"$1\"; then :; else mv \"$1\" \"$2/failed.app\" && if mv \"$3\" \"$1\"; then rm -rf \"$2\"; else mv \"$2/failed.app\" \"$1\"; fi; fi",
+        r#"sleep 1 && if ! /usr/bin/open --env "LATCH_UPDATE_STAGE=${2##*/}" "$1"; then
+            mv "$1" "$2/failed.app" || exit 1
+            if mv "$3" "$1"; then
+                rm -rf "$2/failed.app"
+                rm -f "$2/installed-version"
+                rmdir "$2"
+            else
+                mv "$2/failed.app" "$1"
+            fi
+        fi"#,
         "latch-relaunch",
     ]);
     command.arg(bundle);
@@ -1144,8 +1239,14 @@ fn relaunch_command(
 
 /// Fetch the independently published host executable, checking its own digest.
 pub(crate) fn host_exe(rel: &Release) -> Result<Vec<u8>> {
-    let path = fetch_asset(rel, HOST_EXE)?;
-    let bytes = std::fs::read(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut fetch_asset(rel, HOST_EXE)?, &mut bytes)?;
+    let asset = rel.asset(HOST_EXE).context("missing host executable")?;
+    anyhow::ensure!(
+        bytes.len() as u64 == asset.size
+            && asset.sha256.as_deref() == Some(&update::sha256_hex(&bytes)),
+        "the host download changed while reading it"
+    );
     if bytes.len() < 1024 * 1024 {
         bail!("the release holds no complete {HOST_EXE}");
     }
@@ -1229,7 +1330,7 @@ fn push_host(rel: &Release, ip: Ipv4Addr) -> Result<()> {
                 if attempt == 3 || !is_transient(&e) {
                     return Err(e);
                 }
-                tracing::warn!("host update attempt {attempt}/3: {e:#}");
+                tracing::warn!("connection interrupted on host update attempt {attempt}/3");
                 std::thread::sleep(Duration::from_secs(2 * attempt as u64));
                 last = Some(e);
             }
@@ -1293,15 +1394,27 @@ fn send_host(ip: Ipv4Addr, version: &str, sha: &str, exe: &[u8]) -> Result<()> {
         exe,
         Duration::from_secs(120),
     )?;
-    if r.status != 200 {
-        let why = r
-            .parse::<Ack>()
-            .ok()
+    check_update_reply(&r)
+}
+
+// Older services include local paths and command output in their errors.
+// Accept only a positive acknowledgement and report a local explanation.
+fn check_update_reply(r: &http::Response) -> Result<()> {
+    let ack = r.parse::<Ack>().ok();
+    let why = match r.status {
+        200 if ack.as_ref().is_some_and(|a| a.ok && a.error.is_none()) => return Ok(()),
+        200 => "The service did not confirm the update. Check its version.",
+        403 => "The service refused the update. Check its update settings.",
+        409 if ack
             .and_then(|a| a.error)
-            .unwrap_or_else(|| format!("HTTP {}", r.status));
-        bail!("{why}");
-    }
-    Ok(())
+            .is_some_and(|e| e.contains("a stream is running")) =>
+        {
+            "Wait until the current session ends because a stream is running."
+        }
+        409 => "The service is busy. Check its version before retrying.",
+        _ => "The service rejected the update. Check the service log on that machine.",
+    };
+    Err(anyhow!(UpdateNotice(why)))
 }
 
 /// For the settings card: when the last check happened.
@@ -1377,11 +1490,93 @@ mod tests {
             std::path::Path::new("/parked"),
         );
         let args: Vec<_> = command.get_args().collect();
-        assert_eq!(
-            args[1],
-            "sleep 1 && if /usr/bin/open \"$1\"; then :; else mv \"$1\" \"$2/failed.app\" && if mv \"$3\" \"$1\"; then rm -rf \"$2\"; else mv \"$2/failed.app\" \"$1\"; fi; fi"
-        );
+        let script = args[1].to_str().unwrap();
+        assert!(script.contains(r#"/usr/bin/open --env "LATCH_UPDATE_STAGE=${2##*/}" "$1""#));
+        assert!(!script.contains("touch nope"));
         assert_eq!(args[3], path.as_os_str());
+    }
+
+    #[test]
+    fn only_the_relaunched_version_retires_its_own_backup() {
+        let dir = std::env::temp_dir().join(format!("latch-stage-{:016x}", rand::random::<u64>()));
+        let bundle = dir.join("Latch.app");
+        let name = ".latch-update-0123456789abcdef";
+        let stage = dir.join(name);
+        let backup = stage.join("previous.app");
+        std::fs::create_dir_all(&backup).unwrap();
+        let receipt = stage.join("installed-version");
+        std::fs::write(&receipt, "0.0.1").unwrap();
+        clean_stage(&bundle, name).unwrap();
+        assert!(backup.exists());
+        std::fs::write(&receipt, env!("CARGO_PKG_VERSION")).unwrap();
+        clean_stage(&bundle, &format!("../{name}")).unwrap();
+        assert!(backup.exists());
+        std::fs::create_dir(stage.join("Latch.app")).unwrap();
+        clean_stage(&bundle, name).unwrap();
+        assert!(backup.exists());
+        std::fs::remove_dir(stage.join("Latch.app")).unwrap();
+        let other = dir.join(".latch-update-another");
+        std::fs::create_dir(&other).unwrap();
+        clean_stage(&bundle, name).unwrap();
+        assert!(!stage.exists());
+        assert!(other.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_installs_follow_the_verified_manifest() {
+        let rel = rel_with_mac_asset("9.1.0", "aa");
+        let mut state = State::default();
+        state.set_release(Some(rel.clone()));
+        state.ready = Some(rel.version.clone());
+        state.notice = Some((Tone::Info, "ready".into()));
+        state.set_release(Some(rel.clone()));
+        assert_eq!(state.ready, Some(rel.version.clone()));
+        for changed in [
+            Some(rel_with_mac_asset("9.1.0", "bb")),
+            Some(self::rel("9.0.0")),
+            None,
+        ] {
+            let mut next = state.clone();
+            next.set_release(changed);
+            assert!(next.ready.is_none() && next.notice.is_none());
+        }
+        assert!(state.disabled());
+        assert!(state.ready.is_none() && state.release.is_none() && state.latest.is_none());
+        assert!(!state.disabled());
+    }
+
+    #[test]
+    fn update_acknowledgements_require_success_and_keep_peer_text_private() {
+        let private = "private/peer-details";
+        for status in [200, 403, 409, 500] {
+            let response = http::Response::json(status, &Ack::err(private));
+            let error = check_update_reply(&response).unwrap_err();
+            assert!(!format!("{error:#}").contains(private));
+            assert!(!update_problem(&error).contains(private));
+        }
+        assert!(check_update_reply(&http::Response::json(200, &private)).is_err());
+        assert!(check_update_reply(&http::Response::json(200, &Ack::ok())).is_ok());
+        let busy = http::Response::json(409, &Ack::err("a stream is running"));
+        assert!(is_deferred(&check_update_reply(&busy).unwrap_err()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn interrupted_archive_does_not_consume_another_windows_scratch_directory() {
+        let dir = scratch();
+        let archive = dir.join("broken.tar.gz");
+        std::fs::write(&archive, b"incomplete").unwrap();
+        let unpacked = dir.join("unpacked");
+        std::fs::create_dir(&unpacked).unwrap();
+        let check = || prepare_in(&unpacked, File::open(&archive).unwrap(), &update::current());
+        assert!(check().is_err());
+        assert!(unpacked.exists());
+        std::fs::remove_dir(&unpacked).unwrap();
+        let error = check().unwrap_err();
+        assert!(!error.is::<Unusable>());
+        assert!(!unpacked.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1391,7 +1586,7 @@ mod tests {
         let bundle = dir.join("Latch.app");
         std::fs::create_dir(&bundle).unwrap();
         std::fs::write(bundle.join("version"), "original").unwrap();
-        let outcome = replace_bundle(&bundle, &dir.join("download"), |_, staged| {
+        let outcome = replace_bundle(&bundle, |staged| {
             std::fs::create_dir(staged)?;
             std::fs::write(staged.join("partial"), "incomplete")?;
             bail!("disk full");
@@ -1412,7 +1607,7 @@ mod tests {
         let bundle = dir.join("Latch.app");
         std::fs::create_dir(&bundle).unwrap();
         std::fs::write(bundle.join("version"), "original").unwrap();
-        let staged = replace_bundle(&bundle, &dir.join("download"), |_, staged| {
+        let staged = replace_bundle(&bundle, |staged| {
             std::fs::create_dir(staged)?;
             std::fs::write(staged.join("version"), "updated")?;
             Ok(())
@@ -1448,7 +1643,7 @@ mod tests {
         let bundle = dir.join("Latch.app");
         std::fs::create_dir(&bundle).unwrap();
         std::fs::write(bundle.join("version"), "original").unwrap();
-        let staged = replace_bundle(&bundle, &dir.join("download"), |_, staged| {
+        let staged = replace_bundle(&bundle, |staged| {
             std::fs::create_dir(staged)?;
             std::fs::write(staged.join("version"), "updated")?;
             Ok(())
@@ -1460,7 +1655,8 @@ mod tests {
         );
         let bad_cmd = std::process::Command::new("/path/that/does/not/exist");
         let res = perform_relaunch(&bundle, &staged.parked, &staged.stage, bad_cmd);
-        assert!(res.is_err(), "must fail when spawn fails");
+        assert!(update_problem(&res.unwrap_err()).contains("restored"));
+        assert!(!staged.stage.exists());
         assert_eq!(
             std::fs::read_to_string(bundle.join("version")).unwrap(),
             "original",
@@ -1543,10 +1739,18 @@ mod tests {
         fake_app(&unpacked, "9.9.9", "stale");
         let tarball = tarball_of(&dir, "9.9.8", "fresh");
         let want = Version::new(9, 9, 9);
-        let e = prepare_in(&unpacked, &tarball, &want).unwrap_err();
-        assert!(e.to_string().contains("says 9.9.8"), "{e:#}");
+        assert!(prepare_in(&unpacked, File::open(&tarball).unwrap(), &want).is_err());
+        assert!(unpacked.join("Latch.app").exists());
+        let unpacked = dir.join("fresh-check");
+        let e = prepare_in(&unpacked, File::open(&tarball).unwrap(), &want).unwrap_err();
+        assert!(format!("{e:#}").contains("says 9.9.8"), "{e:#}");
         assert_eq!(
-            prepare_in(&unpacked, &tarball, &Version::new(9, 9, 8)).unwrap(),
+            prepare_in(
+                &unpacked,
+                File::open(&tarball).unwrap(),
+                &Version::new(9, 9, 8)
+            )
+            .unwrap(),
             Version::new(9, 9, 8)
         );
         assert!(!unpacked.exists(), "nothing unpacked is kept");
@@ -1563,16 +1767,16 @@ mod tests {
         let marker =
             |app: &Path| std::fs::read_to_string(app.join("Contents/Resources/marker")).unwrap();
         // The wrong version: refused, and the running app is untouched.
-        let e = replace_bundle(&bundle, &tarball, |t, staged| {
-            stage_from(t, staged, &Version::new(9, 9, 7))
+        let e = replace_bundle(&bundle, |staged| {
+            stage_from(File::open(&tarball)?, staged, &Version::new(9, 9, 7))
         })
         .unwrap_err();
         assert!(format!("{e:#}").contains("says 9.9.9"), "{e:#}");
         assert_eq!(marker(&bundle), "running");
         assert_eq!(std::fs::read_dir(&apps).unwrap().count(), 1);
         // The right one goes in, and only the app comes out of the archive.
-        let staged = replace_bundle(&bundle, &tarball, |t, staged| {
-            stage_from(t, staged, &Version::new(9, 9, 9))
+        let staged = replace_bundle(&bundle, |staged| {
+            stage_from(File::open(&tarball)?, staged, &Version::new(9, 9, 9))
         })
         .unwrap();
         assert_eq!(marker(&bundle), "fresh");
