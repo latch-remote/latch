@@ -239,7 +239,7 @@ impl Sync {
         #[cfg(test)]
         let pair_sender = self.pair_sender.clone();
         std::thread::spawn(move || {
-            if let Some((pokes, seq)) = poke {
+            if let Some((pokes, _)) = poke {
                 let until = Instant::now() + POKE_WAIT;
                 while shared.lock().polled < pokes
                     && Instant::now() < until
@@ -247,14 +247,18 @@ impl Sync {
                 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                if shared.lock().last_seq != seq {
-                    // The PC copied something after all: it pastes that.
-                    shared.lock().finish(id);
+            }
+            let before = {
+                let mut sh = shared.lock();
+                if sh.unsupported || poke.is_some_and(|(_, seq)| sh.last_seq != seq) {
+                    // The PC copied something or cannot sync: paste what it has.
+                    sh.finish(id);
+                    drop(sh);
                     ctx.request_repaint();
                     return;
                 }
-            }
-            let before = shared.lock().sending(&fitted);
+                sh.sending(&fitted)
+            };
             #[cfg(test)]
             let result = if let Some(sender) = pair_sender {
                 // In-memory HTTP peer for the real paste path, including its JSON encoding.
@@ -332,13 +336,13 @@ impl Shared {
     fn sent(&mut self, fitted: &Clipboard, id: u64) {
         self.pc_newer_than = None;
         let text = if self.gave_up >= id {
-            "The clipboard reached the PC after the paste: paste again for it"
+            "The clipboard reached the PC after the paste: paste again for it".to_string()
         } else if fitted.truncated {
-            "Sent the first 32 KB of the clipboard to the PC"
+            format!("Sent only the first {} bytes to the PC", fitted.text.len())
         } else {
-            "Clipboard sent to the PC"
+            "Clipboard sent to the PC".to_string()
         };
-        self.note = Some((text.into(), Instant::now()));
+        self.note = Some((text, Instant::now()));
     }
 
     fn not_sent(&mut self, fitted: &Clipboard, before: String) {
@@ -355,26 +359,23 @@ impl Shared {
     /// Take in one read of the PC's clipboard. True when there is
     /// something new for the window: text to put in the Mac's clipboard,
     /// or a copy of something else to weigh against it.
-    fn observe(&mut self, c: Clipboard, primed: &mut bool) -> bool {
+    fn observe(&mut self, c: Clipboard) -> bool {
         self.selection = c.selection;
-        if !*primed {
-            // The PC's existing clipboard is not a copy that happened
-            // during this stream. Seed last/seq so we do not overwrite
-            // whatever the Mac was holding.
-            *primed = true;
-            self.last_seq = Some(c.seq);
-            if !c.text.is_empty() {
+        let previous = self.last_seq.replace(c.seq);
+        if previous == Some(c.seq) {
+            return false;
+        }
+        if self.readback_expected && same_text(&c.text, &self.last) {
+            // A paste can reach the PC before even the first poll.
+            self.readback_expected = false;
+            return false;
+        }
+        if previous.is_none() {
+            // Seed the PC's existing text without importing it or replacing
+            // a paste still in flight with the older text from this poll.
+            if !self.readback_expected {
                 self.last = c.text;
             }
-            return false;
-        }
-        if self.last_seq == Some(c.seq) {
-            return false;
-        }
-        self.last_seq = Some(c.seq);
-        if !c.text.is_empty() && self.readback_expected && same_text(&c.text, &self.last) {
-            // Our own paste, read back.
-            self.readback_expected = false;
             return false;
         }
         self.readback_expected = false;
@@ -383,18 +384,22 @@ impl Shared {
             // An image or files: nothing to bring over, but what the PC
             // holds is no longer the last text either side had.
             self.last.clear();
+            if self.incoming.take().is_some() {
+                // The window hasn't consumed the previous copy yet.
+                self.note = None;
+            }
             return true;
         }
         self.last = c.text.clone();
-        self.incoming = Some(c.text);
         self.note = Some((
             if c.truncated {
-                "Copied from the PC (cut at 32 KB)".to_string()
+                format!("Copied only the first {} bytes from the PC", c.text.len())
             } else {
                 "Copied from the PC".to_string()
             },
             Instant::now(),
         ));
+        self.incoming = Some(c.text);
         true
     }
 }
@@ -449,7 +454,6 @@ fn fetch(ip: Ipv4Addr) -> Result<Clipboard, Fail> {
 fn poll_loop(ip: Ipv4Addr, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, ctx: egui::Context) {
     let mut failures = 0u32;
     let mut pokes_seen = 0u64;
-    let mut primed = false;
     while !stop.load(Ordering::Relaxed) {
         // Sleep in small steps so a poke or a stop is noticed quickly.
         let mut waited = Duration::ZERO;
@@ -466,20 +470,27 @@ fn poll_loop(ip: Ipv4Addr, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, ct
         }
         pokes_seen = shared.lock().pokes;
         let result = fetch(ip);
-        shared.lock().polled = pokes_seen;
+        // Publish the poll and its result together. A paste waiting for
+        // this copy must see the new sequence before it decides to send.
+        let mut sh = shared.lock();
+        sh.polled = pokes_seen;
         match result {
             Ok(c) => {
                 failures = 0;
-                if shared.lock().observe(c, &mut primed) {
+                let changed = sh.observe(c);
+                drop(sh);
+                if changed {
                     ctx.request_repaint();
                 }
             }
             Err(Fail::Unsupported) => {
-                shared.lock().unsupported = true;
+                sh.unsupported = true;
+                drop(sh);
                 tracing::info!("clipboard: the host has no /v1/clipboard; sync is off");
                 return;
             }
             Err(Fail::Other(e)) => {
+                drop(sh);
                 failures += 1;
                 if failures == 3 {
                     tracing::warn!("clipboard from PC: {e}");
@@ -601,10 +612,9 @@ mod tests {
     #[test]
     fn files_or_an_image_copied_on_the_pc_are_pasted_there_while_the_mac_is_unchanged() {
         let mut sh = Shared::default();
-        let mut primed = false;
-        assert!(!sh.observe(pc("old pc text", 1), &mut primed));
+        assert!(!sh.observe(pc("old pc text", 1)));
         // The PC copies files: no text, a new sequence number.
-        assert!(sh.observe(pc("", 2), &mut primed));
+        assert!(sh.observe(pc("", 2)));
         assert!(sh.incoming.is_none());
         assert!(sh.pc_copied);
         // The window weighs it against the Mac clipboard's change count.
@@ -626,19 +636,59 @@ mod tests {
         drop(sh);
         // Copying the old text again after the files is a copy too.
         let mut sh = s.shared.lock();
-        assert!(sh.observe(pc("old pc text", 3), &mut primed));
+        assert!(sh.observe(pc("old pc text", 3)));
         assert_eq!(sh.incoming.as_deref(), Some("old pc text"));
+    }
+
+    #[test]
+    fn a_newer_image_supersedes_text_the_window_has_not_taken() {
+        let mut sh = Shared::default();
+        sh.observe(pc("", 1));
+        assert!(sh.observe(pc("superseded", 2)));
+        assert!(sh.observe(pc("", 3)));
+        assert!(sh.pc_copied);
+        assert!(sh.incoming.is_none());
+        assert!(sh.note.is_none());
+    }
+
+    #[test]
+    fn the_first_poll_can_overlap_a_paste_without_echoing_it_or_hiding_a_later_copy() {
+        let fitted = Clipboard::fit("from the mac", 0);
+        for first_read_is_echo in [false, true] {
+            let mut sh = Shared::default();
+            sh.sending(&fitted);
+            if !first_read_is_echo {
+                assert!(!sh.observe(pc("old", 1)));
+            }
+            sh.sent(&fitted, 1);
+            assert!(!sh.observe(pc(&fitted.text, 2)));
+            assert!(sh.incoming.is_none());
+            assert!(sh.observe(pc(&fitted.text, 3)));
+            assert_eq!(sh.incoming.as_deref(), Some("from the mac"));
+        }
+    }
+
+    #[test]
+    fn clipboard_notes_report_the_actual_cut_for_heavily_escaped_text() {
+        let fitted = Clipboard::fit(&"\u{1b}".repeat(20_000), 2);
+        assert!(fitted.truncated);
+        assert_eq!(fitted.text.len(), 10_240);
+        let mut sh = Shared::default();
+        sh.sent(&fitted, 1);
+        assert!(sh.note.as_ref().unwrap().0.contains("10240 bytes"));
+        sh.observe(pc("", 1));
+        assert!(sh.observe(fitted));
+        assert!(sh.note.as_ref().unwrap().0.contains("10240 bytes"));
     }
 
     #[test]
     fn text_copied_on_the_pc_comes_over_once() {
         let mut sh = Shared::default();
-        let mut primed = false;
-        sh.observe(pc("", 1), &mut primed);
-        assert!(sh.observe(pc("copied there", 2), &mut primed));
+        sh.observe(pc("", 1));
+        assert!(sh.observe(pc("copied there", 2)));
         assert_eq!(sh.incoming.take().as_deref(), Some("copied there"));
         assert_eq!(sh.last, "copied there");
-        assert!(!sh.observe(pc("copied there", 2), &mut primed), "same seq");
+        assert!(!sh.observe(pc("copied there", 2)), "same seq");
         // The Mac now holds that text: a paste of it sends nothing.
         assert!(!sh.needs(&Clipboard::fit("copied there", 0), None));
     }
@@ -646,19 +696,18 @@ mod tests {
     #[test]
     fn the_pc_reading_back_a_paste_is_not_a_copy() {
         let mut sh = Shared::default();
-        let mut primed = false;
-        sh.observe(pc("before", 1), &mut primed);
+        sh.observe(pc("before", 1));
         let fitted = Clipboard::fit("from the mac", 0);
         let before = sh.sending(&fitted);
         assert_eq!(before, "before");
         sh.sent(&fitted, 1);
-        assert!(!sh.observe(pc("from the mac", 2), &mut primed));
+        assert!(!sh.observe(pc("from the mac", 2)));
         assert!(sh.incoming.is_none() && !sh.pc_copied);
         // A Windows PC reads CRLF back as LF.
         let crlf = Clipboard::fit("a\r\nb", 0);
         sh.sending(&crlf);
         sh.sent(&crlf, 2);
-        assert!(!sh.observe(pc("a\nb", 3), &mut primed));
+        assert!(!sh.observe(pc("a\nb", 3)));
         assert!(sh.incoming.is_none());
         assert!(!sh.needs(&Clipboard::fit("a\nb", 0), None));
         // A send that failed puts the old text back, so the next paste of
@@ -676,20 +725,19 @@ mod tests {
         let fitted = Clipboard::fit(&long, 0);
         assert!(fitted.truncated);
         let mut sh = Shared::default();
-        let mut primed = false;
-        sh.observe(pc("", 1), &mut primed);
+        sh.observe(pc("", 1));
         sh.sending(&fitted);
         sh.sent(&fitted, 1);
-        assert!(sh.note.as_ref().unwrap().0.contains("first 32 KB"));
+        assert!(sh.note.as_ref().unwrap().0.contains("first 32768 bytes"));
         // The PC reads back the cut text under a new number.
-        assert!(!sh.observe(pc(&fitted.text, 2), &mut primed));
+        assert!(!sh.observe(pc(&fitted.text, 2)));
         assert!(sh.incoming.is_none(), "the Mac keeps its whole text");
         assert!(!sh.pc_copied);
         // Pasting the same long text again sends nothing new.
         assert!(!sh.needs(&Clipboard::fit(&long, 0), None));
         // A subsequent copy on the PC with a new sequence (even if matching the truncated text)
         // must be recognized as a copy made on the PC so subsequent pastes do not overwrite it.
-        assert!(sh.observe(pc(&fitted.text, 3), &mut primed));
+        assert!(sh.observe(pc(&fitted.text, 3)));
         assert!(sh.pc_copied);
     }
 
