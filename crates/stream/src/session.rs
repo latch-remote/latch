@@ -2745,6 +2745,16 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     inner.trace_stage("codecs ready");
     let body = serde_json::to_vec(&request).unwrap_or_default();
     let host = SocketAddr::new(server.address, server.port);
+    // Both clones belong to this attempt. A failed handshake can leave the
+    // Session alive indefinitely behind the viewer's reconnect overlay.
+    struct ControlHandles<'a>(&'a Inner);
+    impl Drop for ControlHandles<'_> {
+        fn drop(&mut self) {
+            self.0.control_writer.lock().take();
+            self.0.tcp.lock().take();
+        }
+    }
+    let handles = ControlHandles(inner);
     let mut tcp = match latch_core::http::upgrade_cancellable(
         host,
         control::PATH,
@@ -2783,8 +2793,16 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(START_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
-    *inner.tcp.lock() = tcp.try_clone().ok();
-    *inner.control_writer.lock() = tcp.try_clone().ok();
+    let writer = match tcp.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => {
+            return fail(
+                "connecting",
+                "could not open the stream control writer".into(),
+            )
+        }
+    };
+    *inner.control_writer.lock() = Some(writer);
     if inner.stopping() {
         let _ = tcp.shutdown(Shutdown::Both);
         return;
@@ -2988,8 +3006,7 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let _ = tcp.shutdown(Shutdown::Both);
     // After the host's FIN macOS refuses that shutdown: only closing every
     // handle sends ours, which lets the host finish without waiting.
-    *inner.control_writer.lock() = None;
-    inner.tcp.lock().take();
+    drop(handles);
     drop(tcp);
     inner.trace_stage("joining receiver");
     if let Ok(r) = receiver {
@@ -6008,6 +6025,9 @@ mod tests {
                     }),
                 )
                 .unwrap();
+                // The viewer may retain the failed session for the retry overlay.
+                // The host must see EOF even before Stop or Drop.
+                assert_eq!(tcp.read(&mut [0]).unwrap(), 0);
             });
             let (tx, events) = mpsc::channel();
             let session = Session::start_with_relay(
