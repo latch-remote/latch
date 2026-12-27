@@ -133,7 +133,9 @@ fn main() -> Result<()> {
                 &semver::Version::parse(&version)?,
                 args.linux_update_systemd,
             )
-            .inspect_err(|e| tracing::error!("Linux update failed: {e:#}"));
+            .inspect_err(|e| {
+                tracing::error!("Linux update failed: {}", service::service_problem(e))
+            });
         }
         if args.self_update {
             return latch_host::update::linux::request_update();
@@ -143,13 +145,16 @@ fn main() -> Result<()> {
     if let Err(e) = latch_host::unix_setup::adopt_legacy_bundle(args.background) {
         // Only returns when there was nothing to move or the move failed;
         // either way this copy runs from where it is.
-        tracing::warn!("could not move into Latch.app: {e:#}");
+        tracing::warn!(
+            "could not move into Latch.app: {}",
+            service::service_problem(&e)
+        );
     }
     if let (Some(pid), Some(version), Some(exe)) =
         (args.probation, &args.probation_version, &args.probation_exe)
     {
         return latch_host::update::probation(exe, pid, version).inspect_err(|e| {
-            tracing::error!("the update watcher failed: {e:#}");
+            tracing::error!("the update watcher failed: {}", service::service_problem(e));
         });
     }
     if args.background {
@@ -160,7 +165,12 @@ fn main() -> Result<()> {
         let result = latch_engine::mac::with_main_queue(run);
         #[cfg(not(target_os = "macos"))]
         let result = run();
-        return result.inspect_err(|e| tracing::error!("the service could not start: {e:#}"));
+        return result.inspect_err(|e| {
+            tracing::error!(
+                "the service could not start: {}",
+                service::service_problem(e)
+            )
+        });
     }
     if args.setup {
         return run_setup();

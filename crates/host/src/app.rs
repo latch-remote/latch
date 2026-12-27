@@ -23,6 +23,10 @@ const NOTE_FOR: Duration = Duration::from_secs(10);
 pub struct Shared {
     pub status: Option<Status>,
     pub service_error: Option<String>,
+    pending: Option<ServiceAction>,
+    service_warning: Option<&'static str>,
+    // A stop that timed out may still take effect after the next poll.
+    stop_requested: bool,
     pub setup_running: bool,
     pub setup_result: Option<Result<(), String>>,
     pub setup_log: Vec<String>,
@@ -94,6 +98,7 @@ pub struct HostApp {
     /// A macOS privacy pane was opened from here: a permission granted
     /// there reaches Latch only after it restarts, so the page offers to.
     privacy_opened: bool,
+    poller: Option<std::thread::Thread>,
 }
 
 impl HostApp {
@@ -106,11 +111,12 @@ impl HostApp {
             service_error: viewer_only.then(|| STOPPED.into()),
             ..Default::default()
         }));
-        spawn_poller(shared.clone(), cc.egui_ctx.clone());
+        let poller = spawn_poller(shared.clone(), cc.egui_ctx.clone());
         Self {
             cfg,
             autostart: setup::starts_with_windows(),
             live: true,
+            poller: Some(poller),
             ..Self::headless(shared, Os::HERE)
         }
     }
@@ -129,6 +135,7 @@ impl HostApp {
             os,
             note: None,
             privacy_opened: false,
+            poller: None,
         }
     }
 
@@ -156,9 +163,7 @@ impl HostApp {
             "Restarting Latch's background service…".into(),
             Instant::now(),
         ));
-        if self.live {
-            std::thread::spawn(crate::service::restart_service);
-        }
+        self.request_service(ServiceAction::Restart);
     }
 
     fn commit(&mut self) {
@@ -167,11 +172,11 @@ impl HostApp {
             if !self.live {
                 return;
             }
-            if let Err(e) = self.cfg.save() {
-                tracing::warn!("could not save host config: {e:#}");
+            if self.cfg.save().is_err() {
+                tracing::warn!("could not save host settings");
                 self.note = Some((
                     Tone::Danger,
-                    format!("Couldn't save this setting: {e}."),
+                    "Couldn't save this setting. Check access to the settings folder.".into(),
                     Instant::now(),
                 ));
             }
@@ -244,13 +249,20 @@ impl HostApp {
             self.autostart = on;
             return;
         }
-        if self.os == Os::Mac && on {
-            // Loading the login item starts the service at once, and on a
-            // Mac it exits unless it reads that this Mac is shared.
+        if self.os == Os::Mac {
+            // launchd reads this setting immediately, including on a
+            // concurrent relaunch. Persist both directions before acting.
             let mut cfg = self.cfg.clone();
-            cfg.start_with_windows = true;
-            if let Err(e) = cfg.save() {
-                tracing::warn!("could not save host config: {e:#}");
+            cfg.start_with_windows = on;
+            if cfg.save().is_err() {
+                tracing::warn!("could not save Mac sharing settings");
+                self.note = Some((
+                    Tone::Danger,
+                    "Couldn't save the sharing setting. Check access to the settings folder."
+                        .into(),
+                    Instant::now(),
+                ));
+                return;
             }
         }
         let result = std::env::current_exe()
@@ -260,7 +272,7 @@ impl HostApp {
             Ok(()) => {
                 self.autostart = on;
                 self.cfg.start_with_windows = on;
-                self.dirty = true;
+                self.dirty = self.os != Os::Mac;
                 if self.os == Os::Mac {
                     // On a Mac this is the switch between sharing and only
                     // connecting to the others: it takes effect now.
@@ -268,62 +280,37 @@ impl HostApp {
                     if on {
                         self.start_service();
                     } else {
-                        self.stop_sharing();
+                        self.stop_service();
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!("autostart: {e:#}");
-                if self.os == Os::Mac && on {
-                    // Not shared after all: take back what was saved above,
-                    // or the next window to open would start the service.
-                    if let Err(e) = self.cfg.save() {
-                        tracing::warn!("could not save host config: {e:#}");
-                    }
-                }
-                self.note = Some((
-                    Tone::Danger,
-                    format!("Couldn't change whether Latch starts at login: {e}."),
-                    Instant::now(),
-                ));
+            Err(_) => {
+                let message = if self.os == Os::Mac && self.cfg.save().is_err() {
+                    "Couldn't restore the previous sharing setting. Check Login Items and the settings folder."
+                } else {
+                    "Couldn't change whether Latch starts at login. Check the login item and try again."
+                };
+                tracing::warn!("{message}");
+                self.note = Some((Tone::Danger, message.into(), Instant::now()));
             }
+        }
+    }
+
+    // Only the poller performs service operations. A new request supersedes
+    // a queued action, even if it arrived during an older status request.
+    fn request_service(&self, action: ServiceAction) {
+        if let Some(poller) = &self.poller {
+            self.shared.lock().request(action);
+            poller.unpark();
         }
     }
 
     fn stop_service(&mut self) {
-        if self.live {
-            // Off the UI thread: the service may take a moment to answer.
-            std::thread::spawn(|| {
-                let _ = crate::local_control::request("POST", "/v1/quit", Duration::from_secs(2));
-            });
-        }
-        let mut s = self.shared.lock();
-        s.status = None;
-        s.service_error = Some(STOPPED.into());
-        s.touch();
-    }
-
-    /// Stop the service: nothing is shared and
-    /// nothing of Latch keeps running once the window closes.
-    fn stop_sharing(&mut self) {
-        self.stop_service();
-        #[cfg(not(windows))]
-        if self.live {
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(800));
-            });
-        }
+        self.request_service(ServiceAction::Stop);
     }
 
     fn start_service(&mut self) {
-        {
-            let mut s = self.shared.lock();
-            s.service_error = None;
-            s.touch();
-        }
-        if self.live {
-            std::thread::spawn(crate::service::ensure_service_running);
-        }
+        self.request_service(ServiceAction::Start);
     }
 
     fn open_log_folder(&mut self) {
@@ -351,7 +338,56 @@ impl HostApp {
 /// What the service error says after the user stopped it from here.
 const STOPPED: &str = "Stopped from this window.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
 impl Shared {
+    fn request(&mut self, action: ServiceAction) {
+        self.pending = Some(action);
+        self.stop_requested = action == ServiceAction::Stop;
+        self.service_warning = None;
+        self.touch();
+    }
+
+    fn should_run(&self) -> bool {
+        !self.viewer_only
+            && !self.stop_requested
+            && !self.stopped_by_user()
+            && self.stale_panel.is_none()
+            && self.pending.is_none()
+    }
+
+    fn schedule_update_restart(&mut self, viewer: bool, attempted: bool) -> bool {
+        if !self.should_run() || viewer || attempted {
+            return false;
+        }
+        self.request(ServiceAction::Restart);
+        true
+    }
+
+    fn finish_action(&mut self, action: ServiceAction, result: Result<(), &'static str>) {
+        if self.pending.is_some() {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.status = None;
+                self.stop_requested = false;
+                self.service_error = (action == ServiceAction::Stop).then(|| STOPPED.into());
+                self.service_warning = None;
+            }
+            Err(why) => {
+                tracing::warn!("{why}");
+                self.service_warning = Some(why);
+            }
+        }
+        self.touch();
+    }
+
     /// The service is down because someone pressed Stop, not by accident.
     pub(crate) fn stopped_by_user(&self) -> bool {
         self.service_error.as_deref() == Some(STOPPED)
@@ -366,11 +402,12 @@ impl HostApp {
         let shared = self.shared.lock();
         let status = shared.status.clone();
         let service_error = shared.service_error.clone();
+        let service_warning = shared.service_warning;
         let setup_running = shared.setup_running;
         let setup_result = shared.setup_result.clone();
         let setup_log = shared.setup_log.clone();
         let viewer_only = shared.viewer_only;
-        let stale_panel = shared.stale_panel.clone();
+        let stale_panel = shared.stale_panel.is_some();
         drop(shared);
         if self.live
             && self.os == Os::Mac
@@ -392,6 +429,12 @@ impl HostApp {
         }
 
         let Some(s) = status else {
+            if let Some((tone, text, _)) = self.note.clone() {
+                ui::notice(ui, tone, &text);
+            }
+            if let Some(why) = service_warning {
+                ui::notice(ui, Tone::Danger, why);
+            }
             self.no_service(ui, service_error.as_deref());
             return;
         };
@@ -402,12 +445,14 @@ impl HostApp {
         if let Some((tone, text, _)) = self.note.clone() {
             ui::notice(ui, tone, &text);
         }
-        if let Some(path) = &stale_panel {
+        if let Some(why) = service_warning {
+            ui::notice(ui, Tone::Danger, why);
+        } else if stale_panel {
             ui::notice(
                 ui,
                 Tone::Warning,
                 &format!(
-                    "This window is an older copy of Latch ({}, at {path}); the background service runs {}. Close it and open Latch from {}.",
+                    "This window is an older copy of Latch ({}). The background service runs {}. Close this window and open Latch from {}.",
                     env!("CARGO_PKG_VERSION"),
                     s.version,
                     if self.os == Os::Windows {
@@ -416,6 +461,14 @@ impl HostApp {
                         "Applications"
                     }
                 ),
+            );
+        } else if s.streamer.viewer
+            && update_action(&s.version, env!("CARGO_PKG_VERSION")) == UpdateAction::RestartService
+        {
+            ui::notice(
+                ui,
+                Tone::Neutral,
+                "Latch will restart the older background service after the stream ends.",
             );
         } else if s.version != env!("CARGO_PKG_VERSION") {
             ui::notice(
@@ -1113,7 +1166,29 @@ fn only_aged(old: &Status, new: &Status) -> bool {
     aged && old == *new
 }
 
-fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
+fn run_action(
+    shared: &Mutex<Shared>,
+    action: ServiceAction,
+    stop: impl FnOnce() -> Result<(), &'static str>,
+    start: impl FnOnce(),
+) {
+    let result = if action == ServiceAction::Start {
+        Ok(())
+    } else {
+        stop()
+    };
+    if result.is_ok() && action != ServiceAction::Stop {
+        let s = shared.lock();
+        let allowed = s.pending.is_none() && !s.viewer_only && s.stale_panel.is_none();
+        drop(s);
+        if allowed {
+            start();
+        }
+    }
+    shared.lock().finish_action(action, result);
+}
+
+fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) -> std::thread::Thread {
     std::thread::spawn(move || {
         let mut failures = 0u32;
         let mut respawn = Respawn::new();
@@ -1123,24 +1198,39 @@ fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
             // Repaint only when something the page shows has changed: an
             // idle window draws nothing.
             let mut changed = false;
-            let r: Result<Status, _> =
-                crate::local_control::request("GET", "/v1/status", Duration::from_millis(800))
-                    .and_then(|r| r.parse());
+            let pending = shared.lock().pending.take();
+            if let Some(action) = pending {
+                if action == ServiceAction::Stop {
+                    restarted_service = false;
+                }
+                run_action(&shared, action, crate::service::stop_service, || {
+                    crate::service::ensure_service_running();
+                });
+                ctx.request_repaint();
+                continue;
+            }
+            let r = crate::local_control::request("GET", "/v1/status", Duration::from_millis(800))
+                .map_err(|_| "The local service has not answered. Check the service log.")
+                .and_then(|r| crate::service::service_status(&r));
+            if shared.lock().pending.is_some() {
+                continue;
+            }
             match r {
                 Ok(st) => {
                     failures = 0;
                     respawn = Respawn::new();
                     quick_exit = None;
                     match update_action(&st.version, env!("CARGO_PKG_VERSION")) {
-                        UpdateAction::RestartService if !restarted_service => {
-                            // This panel is newer than the service (an
-                            // update replaced the exe; current_exe still
-                            // names it). Restart once; looping on != used
-                            // to kill a *newer* service every second.
-                            // Through launchd or systemd, which would not
-                            // restart a service that quit by itself.
-                            restarted_service = true;
-                            crate::service::restart_service();
+                        UpdateAction::RestartService => {
+                            let mut s = shared.lock();
+                            if s.schedule_update_restart(st.streamer.viewer, restarted_service) {
+                                restarted_service = true;
+                                continue;
+                            }
+                            if restarted_service && s.service_warning.is_none() {
+                                s.service_warning = Some("The older service is still running. Stop it and start it again from Sharing.");
+                                changed = true;
+                            }
                         }
                         UpdateAction::RelaunchPanel => {
                             if relaunch_if_replaced() {
@@ -1148,15 +1238,8 @@ fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                             }
                             let mut s = shared.lock();
                             if s.stale_panel.is_none() {
-                                let path = crate::service::started_from()
-                                    .map(|e| e.path().display().to_string())
-                                    .unwrap_or_default();
-                                tracing::warn!(
-                                    "this window is Latch {} from {path}, older than the service ({}); not relaunching it",
-                                    env!("CARGO_PKG_VERSION"),
-                                    st.version
-                                );
-                                s.stale_panel = Some(path);
+                                tracing::warn!("this window is older than the service and its executable was not replaced");
+                                s.stale_panel = Some(st.version.clone());
                                 changed = true;
                             }
                         }
@@ -1175,16 +1258,22 @@ fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                     if let Some(why) = crate::service::take_quick_exit() {
                         quick_exit = Some(why);
                     }
+                    let check_stop = shared.lock().stop_requested;
+                    let stopped = check_stop && crate::service::listener_gone();
                     let mut s = shared.lock();
                     // An older copy of the window must not become the
                     // service: it would point the login item at itself.
-                    let stopped_by_user = s.service_error.as_deref() == Some(STOPPED)
-                        || s.viewer_only
-                        || s.stale_panel.is_some();
+                    if stopped && s.stop_requested && s.pending.is_none() {
+                        changed |= !s.stopped_by_user() || s.service_warning.is_some();
+                        s.service_error = Some(STOPPED.into());
+                        s.service_warning = None;
+                        s.stop_requested = false;
+                    }
+                    let stopped_by_user = !s.should_run();
                     changed |= s.status.is_some();
                     s.status = None;
                     if !stopped_by_user {
-                        let e = quick_exit.clone().unwrap_or_else(|| format!("{e}"));
+                        let e = quick_exit.clone().unwrap_or_else(|| e.to_string());
                         changed |= s.service_error.as_deref() != Some(e.as_str());
                         s.service_error = Some(e);
                     }
@@ -1194,7 +1283,11 @@ fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                         // sharing off since this one opened: the service
                         // would only exit again.
                         if crate::service::starts_with_window(&HostConfig::load()) {
-                            crate::service::ensure_service_running();
+                            let mut s = shared.lock();
+                            if s.should_run() {
+                                s.request(ServiceAction::Start);
+                                continue;
+                            }
                         } else {
                             let mut s = shared.lock();
                             s.viewer_only = true;
@@ -1208,9 +1301,9 @@ fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                 shared.lock().touch();
                 ctx.request_repaint();
             }
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::park_timeout(Duration::from_secs(1));
         }
-    });
+    }).thread().clone()
 }
 
 #[cfg(test)]
@@ -1232,6 +1325,60 @@ mod tests {
             utf16.extend_from_slice(&c.to_le_bytes());
         }
         assert_eq!(decode_log(&utf16), "hi\n");
+    }
+
+    #[test]
+    fn an_update_waits_for_viewers_and_never_overrides_stop() {
+        let mut s = Shared::default();
+        assert!(!s.schedule_update_restart(true, false));
+        assert!(s.schedule_update_restart(false, false));
+        assert_eq!(s.pending.take(), Some(ServiceAction::Restart));
+        assert!(!s.schedule_update_restart(false, true));
+        s.request(ServiceAction::Stop);
+        assert!(!s.schedule_update_restart(false, false));
+        assert_eq!(s.pending.take(), Some(ServiceAction::Stop));
+        s.finish_action(ServiceAction::Stop, Err("timed out"));
+        assert!(!s.should_run());
+        assert!(!s.schedule_update_restart(false, false));
+    }
+
+    #[test]
+    fn stopping_during_a_restart_cancels_the_start_and_suppresses_respawn() {
+        let shared = Mutex::new(Shared::default());
+        run_action(
+            &shared,
+            ServiceAction::Restart,
+            || {
+                shared.lock().request(ServiceAction::Stop);
+                Ok(())
+            },
+            || panic!("started after Stop"),
+        );
+        let mut s = shared.lock();
+        assert_eq!(s.pending.take(), Some(ServiceAction::Stop));
+        s.finish_action(ServiceAction::Stop, Ok(()));
+        assert!(s.stopped_by_user());
+        assert!(!s.should_run());
+    }
+
+    #[test]
+    fn a_refused_quit_keeps_the_live_status_and_never_starts_a_second_service() {
+        let shared = Mutex::new(Shared {
+            status: Some(Status::default()),
+            ..Default::default()
+        });
+        for action in [ServiceAction::Stop, ServiceAction::Restart] {
+            run_action(
+                &shared,
+                action,
+                || Err("busy"),
+                || panic!("duplicate start"),
+            );
+            let s = shared.lock();
+            assert!(s.status.is_some());
+            assert!(!s.stopped_by_user());
+            assert_eq!(s.service_warning, Some("busy"));
+        }
     }
 
     #[test]
