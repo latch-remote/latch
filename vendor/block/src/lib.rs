@@ -51,13 +51,14 @@ use std::ops::{Deref, DerefMut};
 use std::os::raw::{c_int, c_ulong, c_void};
 use std::ptr;
 
-enum Class { }
+// Apple's Block.h declares _NSConcreteStackBlock as void *[32].
+type Class = [*mut c_void; 32];
 
 #[cfg_attr(any(target_os = "macos", target_os = "ios"),
            link(name = "System", kind = "dylib"))]
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios")),
            link(name = "BlocksRuntime", kind = "dylib"))]
-extern {
+extern "C" {
     static _NSConcreteStackBlock: Class;
 
     fn _Block_copy(block: *const c_void) -> *mut c_void;
@@ -77,7 +78,7 @@ macro_rules! block_args_impl {
     ($($a:ident : $t:ident),*) => (
         impl<$($t),*> BlockArguments for ($($t,)*) {
             unsafe fn call_block<R>(self, block: *mut Block<Self, R>) -> R {
-                let invoke: unsafe extern fn(*mut Block<Self, R> $(, $t)*) -> R = {
+                let invoke: unsafe extern "C" fn(*mut Block<Self, R> $(, $t)*) -> R = {
                     let base = block as *mut BlockBase<Self, R>;
                     mem::transmute((*base).invoke)
                 };
@@ -107,7 +108,7 @@ struct BlockBase<A, R> {
     isa: *const Class,
     flags: c_int,
     _reserved: c_int,
-    invoke: unsafe extern fn(*mut Block<A, R>, ...) -> R,
+    invoke: unsafe extern "C" fn(*mut Block<A, R>, ...) -> R,
 }
 
 /// An Objective-C block that takes arguments of `A` when called and
@@ -197,7 +198,7 @@ macro_rules! concrete_block_impl {
             type Ret = R;
 
             fn into_concrete_block(self) -> ConcreteBlock<($($t,)*), R, X> {
-                unsafe extern fn $f<$($t,)* R, X>(
+                unsafe extern "C" fn $f<$($t,)* R, X>(
                         block_ptr: *mut ConcreteBlock<($($t,)*), R, X>
                         $(, $a: $t)*) -> R
                         where X: Fn($($t,)*) -> R {
@@ -205,7 +206,7 @@ macro_rules! concrete_block_impl {
                     (block.closure)($($a),*)
                 }
 
-                let f: unsafe extern fn(*mut ConcreteBlock<($($t,)*), R, X> $(, $a: $t)*) -> R = $f;
+                let f: unsafe extern "C" fn(*mut ConcreteBlock<($($t,)*), R, X> $(, $a: $t)*) -> R = $f;
                 unsafe {
                     ConcreteBlock::with_invoke(mem::transmute(f), self)
                 }
@@ -251,11 +252,11 @@ impl<A, R, F> ConcreteBlock<A, R, F> {
     /// Constructs a `ConcreteBlock` with the given invoke function and closure.
     /// Unsafe because the caller must ensure the invoke function takes the
     /// correct arguments.
-    unsafe fn with_invoke(invoke: unsafe extern fn(*mut Self, ...) -> R,
+    unsafe fn with_invoke(invoke: unsafe extern "C" fn(*mut Self, ...) -> R,
             closure: F) -> Self {
         ConcreteBlock {
             base: BlockBase {
-                isa: &_NSConcreteStackBlock,
+                isa: ptr::addr_of!(_NSConcreteStackBlock),
                 // 1 << 25 = BLOCK_HAS_COPY_DISPOSE
                 flags: 1 << 25,
                 _reserved: 0,
@@ -305,12 +306,12 @@ impl<A, R, F> DerefMut for ConcreteBlock<A, R, F> {
     }
 }
 
-unsafe extern fn block_context_dispose<B>(block: &mut B) {
+unsafe extern "C" fn block_context_dispose<B>(block: &mut B) {
     // Read the block onto the stack and let it drop
     ptr::read(block);
 }
 
-unsafe extern fn block_context_copy<B>(_dst: &mut B, _src: &B) {
+unsafe extern "C" fn block_context_copy<B>(_dst: &mut B, _src: &B) {
     // The runtime memmoves the src block into the dst block, nothing to do
 }
 
@@ -318,8 +319,8 @@ unsafe extern fn block_context_copy<B>(_dst: &mut B, _src: &B) {
 struct BlockDescriptor<B> {
     _reserved: c_ulong,
     block_size: c_ulong,
-    copy_helper: unsafe extern fn(&mut B, &B),
-    dispose_helper: unsafe extern fn(&mut B),
+    copy_helper: unsafe extern "C" fn(&mut B, &B),
+    dispose_helper: unsafe extern "C" fn(&mut B),
 }
 
 impl<B> BlockDescriptor<B> {
@@ -330,5 +331,24 @@ impl<B> BlockDescriptor<B> {
             copy_helper: block_context_copy::<B>,
             dispose_helper: block_context_dispose::<B>,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConcreteBlock;
+
+    #[test]
+    fn copied_block_keeps_its_capture_after_the_stack_frame_returns() {
+        fn make_block() -> super::RcBlock<(usize,), usize> {
+            let text = String::from("Latch");
+            ConcreteBlock::new(move |n: usize| n + text.len()).copy()
+        }
+
+        let block = make_block();
+        let retained = block.clone();
+        drop(block);
+        // The closure above accepts one usize and has no other callers.
+        assert_eq!(unsafe { retained.call((2,)) }, 7);
     }
 }

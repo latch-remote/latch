@@ -26,5 +26,5 @@ decoder in both byte orders, including malformed fields. Check that both
 consumers still resolve to this copy with
 `cargo tree --locked --target x86_64-unknown-linux-gnu -i zbus`.
 The advisories workflow separately checks the upstream version
-because cargo-audit skips local paths. Remove that step and the Cargo patch
-when both dependency paths can use zbus 6.9 or later.
+because cargo-audit skips local paths. Remove the zbus entry, its advisory
+exception and the Cargo patch when both paths can use zbus 6.9 or later.
