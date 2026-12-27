@@ -791,7 +791,7 @@ pub fn run_as_admin(
         let wake = crate::wake::probe();
         let plan = Plan {
             elevated_input: elevated_input
-                .unwrap_or_else(|| crate::config::HostConfig::load_read_only().elevated_input),
+                .context("setup needs the requesting user's input setting")?,
             exe: program,
             adapter: &wake.adapter,
             adapter_description: &wake.description,

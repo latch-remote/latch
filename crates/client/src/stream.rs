@@ -6348,6 +6348,13 @@ pub(crate) mod tests {
         assert!(h.query_by_label(DESKTOP_UNAVAILABLE).is_some());
         assert!(h.query_by_label("Connection lost").is_none());
         assert!(h.query_by_label("Reconnect now").is_some());
+
+        h.state_mut()
+            .view
+            .set_reconnect_reason("connection timed out");
+        h.run_steps(2);
+        assert!(h.query_by_label(DESKTOP_UNAVAILABLE).is_none());
+        assert!(h.query_by_label("Connection lost").is_some());
     }
 
     #[test]

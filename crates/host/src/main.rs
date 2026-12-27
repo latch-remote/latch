@@ -79,7 +79,7 @@ struct Args {
     local_app_data: Option<std::path::PathBuf>,
     /// The installed latch-host.exe the firewall rules name, passed by the
     /// staging step to the copy it runs from Program Files.
-    #[arg(long, value_name = "EXE", requires = "setup_elevated", hide = true)]
+    #[arg(long, value_name = "EXE", requires_all = ["setup_elevated", "for_user", "elevated_input"], hide = true)]
     program: Option<std::path::PathBuf>,
     /// The user who asked for setup, unelevated (their SID), passed by the
     /// staging step: the administrator who approved the prompt may be
@@ -330,15 +330,22 @@ mod tests {
         .unwrap();
         assert_eq!(log_file(&args), None);
         assert_eq!(std::env::var_os("LOCALAPPDATA"), before);
-        let staged = Args::try_parse_from([
-            "latch-host",
-            "--setup-elevated",
-            "--program",
-            r"C:\Users\Ada\AppData\Local\Latch\latch-host.exe",
-        ])
-        .unwrap();
-        assert_eq!(log_file(&staged), None);
-        assert!(staged.program.is_some());
+        // The staged copy cannot infer either choice from the account
+        // that answered the administrator prompt.
+        for extra in [
+            vec![],
+            vec!["--for-user", "S-1-5-21-1-2-3-1001"],
+            vec!["--elevated-input", "true"],
+            vec![
+                "--for-user",
+                "S-1-5-21-1-2-3-1001",
+                "--elevated-input",
+                "perhaps",
+            ],
+        ] {
+            let args = ["latch-host", "--setup-elevated", "--program", "x.exe"];
+            assert!(Args::try_parse_from(args.into_iter().chain(extra)).is_err());
+        }
         // The staging step names the user setup is for, and their setting.
         let staged = Args::try_parse_from([
             "latch-host",
@@ -351,6 +358,7 @@ mod tests {
             "true",
         ])
         .unwrap();
+        assert_eq!(log_file(&staged), None);
         assert_eq!(staged.for_user.as_deref(), Some("S-1-5-21-1-2-3-1001"));
         assert_eq!(staged.elevated_input, Some(true));
         assert!(Args::try_parse_from([

@@ -16,9 +16,13 @@ pub fn proxy() -> (UdpSocket, TcpListener) {
 
 #[allow(dead_code)]
 pub fn host() -> (Arc<Server>, TcpListener) {
+    host_with(options)
+}
+
+pub fn host_with(make_options: impl Fn() -> Options) -> (Arc<Server>, TcpListener) {
     ports::retry_bind(|port| {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-        let server = Server::bind(tcp.local_addr()?.port(), options())?;
+        let server = Server::bind(tcp.local_addr()?.port(), make_options())?;
         Ok((server, tcp))
     })
 }

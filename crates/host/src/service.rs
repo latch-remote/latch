@@ -1773,16 +1773,25 @@ mod tests {
 
     #[test]
     fn preparation_failure_preserves_retryability_after_upgrade() {
-        for (codecs, expected) in [
-            (vec!["h264-baseline"], end::TRANSPORT_FAILED),
-            (vec![], end::CAPTURE_FAILED),
+        for (codecs, locked, expected) in [
+            (vec!["h264-baseline"], false, end::TRANSPORT_FAILED),
+            (vec!["h264-baseline"], true, end::TRANSPORT_FAILED),
+            (vec![], false, end::CAPTURE_FAILED),
         ] {
             let svc = Arc::new(Service::new());
             *svc.server.lock() = Some(
                 Server::bind(
                     0,
                     Options {
-                        prepare: Some(Box::new(|_| anyhow::bail!("temporary desktop failure"))),
+                        prepare: Some(Box::new(move |_| {
+                            if locked {
+                                return Err(anyhow::Error::new(
+                                    latch_engine::video::DesktopUnavailable,
+                                )
+                                .context("internal display details"));
+                            }
+                            anyhow::bail!("temporary desktop failure")
+                        })),
                         ..Options::default()
                     },
                 )
@@ -1790,11 +1799,12 @@ mod tests {
             );
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
+            let host = svc.clone();
             std::thread::spawn(move || {
                 http::serve_with_peer_check(
                     listener,
                     |_| true,
-                    move |_, req| svc.stream("100.64.0.1:1234".parse().unwrap(), req),
+                    move |_, req| host.stream("100.64.0.1:1234".parse().unwrap(), req),
                 )
             });
             let body = serde_json::to_vec(&serde_json::json!({
@@ -1812,9 +1822,15 @@ mod tests {
             .unwrap()
             .unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            assert!(
-                matches!(control::read_message(&mut tcp).unwrap(), control::Message::End(e) if e.code == expected)
-            );
+            let control::Message::End(reason) = control::read_message(&mut tcp).unwrap() else {
+                panic!("the host accepted a refused stream")
+            };
+            assert_eq!(reason.code, expected);
+            if locked {
+                assert_eq!(reason.message, end::DESKTOP_UNAVAILABLE);
+            }
+            assert!(svc.clipboard_lease.lock().is_none());
+            assert!(!svc.server.lock().as_ref().unwrap().busy());
         }
     }
 
