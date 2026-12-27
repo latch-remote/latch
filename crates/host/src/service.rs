@@ -180,7 +180,15 @@ impl Service {
         if self.power_pending.swap(true, Ordering::AcqRel) {
             return None;
         }
-        Some(self.admission.lock())
+        let admission = self.admission.lock();
+        // Once the swap starts, exiting mid-rename could leave no installed
+        // executable. The replacement can accept Stop during probation.
+        #[cfg(windows)]
+        if self.update_running.load(Ordering::Acquire) {
+            self.power_pending.store(false, Ordering::Release);
+            return None;
+        }
+        Some(admission)
     }
 
     fn streaming_status(&self) -> Streamer {
@@ -293,37 +301,27 @@ impl Service {
         } else {
             match TcpListener::bind(addr) {
                 Ok(l) => l,
+                // Only an occupied port is benign. Surface other failures
+                // (e.g. a permission error) to Task Scheduler.
+                Err(e) if scheduled && e.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
                 Err(e) if service_alive() => {
                     // launchd, systemd or the window started this copy while
                     // another already serves. Exit 0: a supervisor that
                     // restarts on failure then leaves the running one alone
                     // instead of respawning this one every few seconds.
-                    if !scheduled {
-                        self.log(format!(
-                            "another Latch service already answers on TCP {port}; this copy exits ({e})"
-                        ));
-                    }
+                    self.log(format!(
+                        "another Latch service already answers on TCP {port}; this copy exits ({e})"
+                    ));
                     return Ok(());
                 }
-                // A scheduled check finds the port taken by a copy that is
-                // starting or busy: that copy serves, so this one leaves quietly.
-                Err(_) if scheduled => return Ok(()),
                 Err(e) => return Err(e).context(format!("bind TCP {port}")),
             }
         };
         #[cfg(windows)]
-        {
-            drop(handover);
-            if scheduled {
-                // A quit or handover may have started after the preflight.
-                if crate::windows_startup::handover_active()?
-                    || crate::windows_startup::stopped_this_logon()?
-                {
-                    return Ok(());
-                }
-            } else if let Err(e) = crate::windows_startup::clear_stop() {
-                tracing::warn!("{e:#}");
-            }
+        drop(handover);
+        #[cfg(any(windows, test))]
+        if scheduled && crate::watchdog::should_exit(handover_active, || false)? {
+            return Ok(());
         }
         if let Err(e) = crate::prep::migrate() {
             self.log(format!("migrating legacy configuration: {e:#}"));
@@ -344,6 +342,14 @@ impl Service {
                 mic: mic_opener(),
             },
         )?);
+        // A failed start must not undo Stop. Only an explicit start that
+        // acquired both listeners can resume this sign-in.
+        #[cfg(any(windows, test))]
+        if !scheduled && !replacing {
+            if let Err(e) = crate::watchdog::clear_stop() {
+                tracing::warn!("{e:#}");
+            }
+        }
         self.log(format!(
             "Latch Host {} listening on TCP and UDP {port}",
             env!("CARGO_PKG_VERSION")
@@ -982,8 +988,8 @@ impl Service {
                 // The stream has ended already: quit even if the marker can't
                 // be written. The logon task then brings the host back within
                 // five minutes instead of it staying up after a Stop.
-                #[cfg(windows)]
-                if let Err(e) = crate::windows_startup::record_stop() {
+                #[cfg(any(windows, test))]
+                if let Err(e) = crate::watchdog::record_stop() {
                     self.log(format!("could not record the stop for this sign-in: {e:#}"));
                 }
                 self.log("control panel asked the service to stop");
@@ -1031,6 +1037,9 @@ impl Service {
             );
         }
         let _admission = self.admission.lock();
+        if self.power_pending.load(Ordering::Acquire) {
+            return Response::json(409, &Ack::err("the host is stopping"));
+        }
         if self.update_running.swap(true, Ordering::AcqRel) {
             return Response::json(409, &Ack::err("an update is already being installed"));
         }
@@ -1526,16 +1535,20 @@ pub fn service_alive() -> bool {
     .unwrap_or(false)
 }
 
+#[cfg(windows)]
+use crate::windows_startup::handover_active;
+
+#[cfg(all(test, not(windows)))]
+fn handover_active() -> Result<bool> {
+    Ok(false)
+}
+
 /// Run before initializing logs or constructing a service.
 pub fn scheduled_should_exit() -> Result<bool> {
     #[cfg(windows)]
-    return crate::windows_startup::scheduled_should_exit(
-        crate::windows_startup::handover_active,
-        service_alive,
-        crate::windows_startup::stopped_this_logon,
-    );
+    return crate::watchdog::should_exit(handover_active, service_alive);
     #[cfg(not(windows))]
-    Ok(service_alive())
+    anyhow::bail!("--scheduled requires Windows")
 }
 
 /// Whether opening the window starts the background service. A PC must
@@ -2324,6 +2337,19 @@ mod tests {
         assert!(!sent_by_latch(&req));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn stop_and_update_cannot_both_take_admission() {
+        let svc = Service::new();
+        svc.update_running.store(true, Ordering::Release);
+        assert!(!svc.stop_stream());
+        assert!(!svc.power_pending.load(Ordering::Acquire));
+        svc.update_running.store(false, Ordering::Release);
+        assert!(svc.stop_stream());
+        assert_eq!(svc.update(LOOPBACK, &Request::default()).status, 409);
+        assert!(!svc.update_running.load(Ordering::Acquire));
+    }
+
     #[test]
     fn updates_are_serialized_and_a_rejected_upload_releases_the_slot() {
         let svc = Service::new();
@@ -3009,3 +3035,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod watchdog_tests;

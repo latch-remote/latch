@@ -25,7 +25,7 @@ struct Args {
     #[arg(long)]
     background: bool,
     /// Start from the Windows logon watchdog.
-    #[arg(long, requires = "background", conflicts_with_all = ["replaces", "probation"])]
+    #[arg(long, hide = true, requires = "background", conflicts_with_all = ["replaces", "probation", "probation_version", "probation_exe"])]
     scheduled: bool,
     /// Started by an update: wait for this process to give up the port.
     #[arg(long, requires = "background")]
@@ -301,6 +301,18 @@ mod tests {
     #[test]
     fn scheduled_is_only_a_background_start() {
         assert!(Args::try_parse_from(["latch-host", "--scheduled"]).is_err());
+        assert!(Args::try_parse_from([
+            "latch-host",
+            "--background",
+            "--scheduled",
+            "--probation",
+            "42",
+            "--probation-version",
+            "9.0.0",
+            "--probation-exe",
+            "latch-host.exe",
+        ])
+        .is_err());
         assert!(
             Args::try_parse_from(["latch-host", "--background", "--scheduled"])
                 .unwrap()

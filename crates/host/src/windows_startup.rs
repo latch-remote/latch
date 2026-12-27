@@ -1,7 +1,5 @@
 use anyhow::{Context, Result};
-use std::io::ErrorKind;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
@@ -14,7 +12,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenMutexW, OpenProcessToken,
-    SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
+    SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 const HANDOVER: &str = r"Local\LatchHostHandover";
@@ -63,7 +61,10 @@ pub(crate) fn elevated() -> Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-fn logon_luid() -> Result<String> {
+pub(crate) fn logon() -> Result<crate::watchdog::Logon> {
+    use windows::Win32::Security::Authentication::Identity::{
+        LsaFreeReturnBuffer, LsaGetLogonSessionData,
+    };
     let mut token = current_token()?;
     // SAFETY: TokenElevationType writes TOKEN_ELEVATION_TYPE.
     let elevation: TOKEN_ELEVATION_TYPE = unsafe { token_info(&token, TokenElevationType) }?;
@@ -79,45 +80,23 @@ fn logon_luid() -> Result<String> {
     let stats: TOKEN_STATISTICS =
         unsafe { token_info(&token, TokenStatistics) }.context("read logon session")?;
     let id = stats.AuthenticationId;
-    Ok(format!("{:08x}{:08x}", id.HighPart, id.LowPart))
-}
-
-fn stop_marker() -> Result<PathBuf> {
-    Ok(latch_core::config::data_dir()?.join("stopped-logon"))
-}
-
-pub(crate) fn record_stop() -> Result<()> {
-    std::fs::write(stop_marker()?, logon_luid()?).context("write the stop marker")
-}
-
-pub(crate) fn clear_stop() -> Result<()> {
-    match std::fs::remove_file(stop_marker()?) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result.context("clear the stop marker"),
-    }
-}
-
-pub(crate) fn stopped_this_logon() -> Result<bool> {
-    marker_matches(&stop_marker()?, logon_luid()?)
-}
-
-fn marker_matches(marker: &Path, luid: String) -> Result<bool> {
-    match std::fs::read(marker) {
-        Ok(bytes) => Ok(bytes == luid.as_bytes()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).context("read the stop marker"),
-    }
-}
-
-pub(crate) fn scheduled_should_exit(
-    handover: impl FnOnce() -> Result<bool>,
-    service_alive: impl FnOnce() -> bool,
-    stopped: impl FnOnce() -> Result<bool>,
-) -> Result<bool> {
-    if handover()? || service_alive() {
-        return Ok(true);
-    }
-    stopped()
+    // AuthenticationId is unique only until reboot. Bind the marker to
+    // the sign-in time as well, including when the same LUID is reused.
+    let mut data = std::ptr::null_mut();
+    // SAFETY: id is from this user's token and data is a writable out pointer.
+    unsafe { LsaGetLogonSessionData(&id, &mut data).ok() }.context("read sign-in time")?;
+    anyhow::ensure!(!data.is_null(), "missing logon session data");
+    // SAFETY: LSA returned a non-null session buffer. Copy the time before
+    // freeing it and do not retain any pointers into the buffer.
+    let time = unsafe {
+        let time = (*data).LogonTime;
+        LsaFreeReturnBuffer(data.cast()).ok()?;
+        time
+    };
+    Ok(crate::watchdog::Logon {
+        luid: ((id.HighPart as u64) << 32) | u64::from(id.LowPart),
+        time,
+    })
 }
 
 /// Hold a reference to the mutex for its lifetime. No thread takes ownership
@@ -154,7 +133,11 @@ fn handover_exists(name: &str) -> Result<bool> {
 /// A child signals only after acquiring the same guard. The parent keeps
 /// its own handle until then, including when handing back a rolled-back exe.
 pub(crate) fn hold_child_handover() -> Result<OwnedHandle> {
-    let guard = hold_handover()?;
+    acknowledge_handover(HANDOVER)
+}
+
+fn acknowledge_handover(guard_name: &str) -> Result<OwnedHandle> {
+    let guard = acquire_handover(guard_name)?;
     if let Some(name) = std::env::var_os(HANDOVER_READY) {
         // SAFETY: the name lives through the call and the event handle is owned.
         let event = own(unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) }?);
@@ -165,6 +148,10 @@ pub(crate) fn hold_child_handover() -> Result<OwnedHandle> {
 }
 
 pub(crate) fn spawn_handover(command: &mut Command) -> Result<std::process::Child> {
+    spawn_with_deadline(command, HANDOVER_ACK_MS)
+}
+
+fn spawn_with_deadline(command: &mut Command, timeout_ms: u32) -> Result<std::process::Child> {
     let name = format!(
         r"Local\LatchHostHandoverReady-{:032x}",
         rand::random::<u128>()
@@ -172,10 +159,11 @@ pub(crate) fn spawn_handover(command: &mut Command) -> Result<std::process::Chil
     // SAFETY: the name lives through the call and the event handle is owned.
     let event = own(unsafe { CreateEventW(None, true, false, &HSTRING::from(&name)) }?);
     let mut child = command.env(HANDOVER_READY, name).spawn()?;
-    // SAFETY: the process owns the event for the entire wait.
-    if unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), HANDOVER_ACK_MS) }
-        == WAIT_OBJECT_0
-    {
+    // A child that cannot start (e.g. a missing DLL) cannot acknowledge.
+    // Wait for either signal so it needn't exhaust the full deadline.
+    let handles = [HANDLE(event.as_raw_handle()), HANDLE(child.as_raw_handle())];
+    // SAFETY: both owned handles stay open for the entire wait.
+    if unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) } == WAIT_OBJECT_0 {
         return Ok(child);
     }
     let _ = child.kill();
@@ -206,29 +194,44 @@ mod tests {
     }
 
     #[test]
-    fn stop_marker_only_matches_its_logon_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("stopped-logon");
-        let ours = logon_luid().unwrap();
-        assert!(!marker_matches(&marker, ours.clone()).unwrap());
-        std::fs::write(&marker, &ours).unwrap();
-        assert!(marker_matches(&marker, ours).unwrap());
-        assert!(!marker_matches(&marker, "different logon".into()).unwrap());
+    fn handover_child() {
+        let Ok(name) = std::env::var("LATCH_TEST_GUARD") else {
+            return;
+        };
+        if name == "exit" {
+            return;
+        }
+        let _guard = (name != "hang").then(|| acknowledge_handover(&name).unwrap());
+        // The parent kills and reaps this process after the assertion.
+        std::thread::sleep(std::time::Duration::from_secs(45));
     }
 
     #[test]
-    fn scheduled_start_skips_startup_work_when_a_service_answers() {
-        assert!(scheduled_should_exit(
-            || Ok(false),
-            || true,
-            || panic!("already serving, no need to read the stop marker")
-        )
-        .unwrap());
-        assert!(scheduled_should_exit(
-            || Ok(true),
-            || panic!("handover protects the port"),
-            || panic!("handover already blocked startup")
-        )
-        .unwrap());
+    fn only_a_child_holding_the_guard_can_complete_the_handoff() {
+        let child = |name: &str| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "windows_startup::tests::handover_child"])
+                .env("LATCH_TEST_GUARD", name);
+            command
+        };
+        let name = format!(r"Local\LatchTestGuard-{:032x}", rand::random::<u128>());
+        let parent = acquire_handover(&name).unwrap();
+        let mut replacement = spawn_handover(&mut child(&name)).unwrap();
+        drop(parent);
+        let covered = handover_exists(&name).unwrap();
+        replacement.kill().unwrap();
+        replacement.wait().unwrap();
+        assert!(covered);
+        assert!(!handover_exists(&name).unwrap());
+        assert!(spawn_handover(&mut child("exit")).is_err());
+        assert!(spawn_with_deadline(&mut child("hang"), 50).is_err());
+    }
+
+    #[test]
+    fn the_current_sign_in_has_a_stable_identity() {
+        let first = logon().unwrap();
+        assert!(first.time > 0);
+        assert_eq!(first, logon().unwrap());
     }
 }

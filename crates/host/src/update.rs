@@ -285,8 +285,11 @@ pub fn probation(exe: &Path, new_pid: u32, version: &str) -> Result<()> {
         HEALTHY_FOR,
         Duration::from_millis(500),
     );
-    let Err(why) = verdict else {
-        tracing::info!("Latch Host {version} is up and answering; the update is done");
+    #[cfg(windows)]
+    let stopped = crate::watchdog::stopped_this_logon;
+    #[cfg(not(windows))]
+    let stopped = || Ok(false);
+    let Some(why) = rollback_reason(verdict, stopped)? else {
         return Ok(());
     };
     tracing::error!("Latch Host {version} {why}; putting the previous version back");
@@ -301,6 +304,25 @@ pub fn probation(exe: &Path, new_pid: u32, version: &str) -> Result<()> {
         .context("start the previous version again")?;
     tracing::info!("the previous version is back in place and starting");
     Ok(())
+}
+
+/// An authenticated Stop while the watcher waits for sustained health
+/// is intentional. Restoring and launching the retired host would undo it.
+fn rollback_reason(
+    verdict: std::result::Result<(), String>,
+    stopped: impl FnOnce() -> Result<bool>,
+) -> Result<Option<String>> {
+    match verdict {
+        Ok(()) => {
+            tracing::info!("the updated host is up and answering");
+            Ok(None)
+        }
+        Err(_) if stopped()? => {
+            tracing::info!("the owner stopped Latch during update probation");
+            Ok(None)
+        }
+        Err(why) => Ok(Some(why)),
+    }
 }
 
 /// Wait until `probe` has said `want` for `healthy_for` without a gap, or
@@ -589,6 +611,18 @@ mod tests {
         };
         let e = watch(flaky, want, ms(150), ms(100), ms(10)).unwrap_err();
         assert!(e.contains("stopped answering"), "{e}");
+    }
+
+    #[test]
+    fn probation_rolls_back_a_crash_but_never_restarts_an_intentional_stop() {
+        let failed = || Err("stopped answering".to_owned());
+        assert_eq!(rollback_reason(Ok(()), || panic!("healthy")).unwrap(), None);
+        assert_eq!(rollback_reason(failed(), || Ok(true)).unwrap(), None);
+        assert_eq!(
+            rollback_reason(failed(), || Ok(false)).unwrap().as_deref(),
+            Some("stopped answering")
+        );
+        assert!(rollback_reason(failed(), || anyhow::bail!("unreadable marker")).is_err());
     }
 
     #[test]
