@@ -730,11 +730,7 @@ impl ClientApp {
                     }
                     Event::Failed { stage, message } => {
                         let cancelled = prog.cancel || self.power_sent.load(Ordering::Relaxed);
-                        tracing::warn!(
-                            "{}: the stream failed at the {stage} step: {message}{}",
-                            live.pc,
-                            if cancelled { " after a stop" } else { "" }
-                        );
+                        tracing::warn!(%stage, cancelled, "stream failed");
                         self.stream_failed = !cancelled;
                         if !cancelled {
                             if stage == "connecting" {
@@ -746,7 +742,13 @@ impl ClientApp {
                             }
                         }
                         prog.step = Step::Ended {
-                            error: (!cancelled).then(|| stream_failure(&message)),
+                            error: (!cancelled).then(|| {
+                                if self.streamed || stage == "protocol" {
+                                    message
+                                } else {
+                                    stream_failure(&message)
+                                }
+                            }),
                         };
                     }
                     Event::Terminated { code, message } => {
@@ -770,13 +772,9 @@ impl ClientApp {
                             self.view.handle_interruption();
                         }
                         if code != 0 {
-                            tracing::warn!(
-                                "{}: the stream ended, code {code}: {message}{}",
-                                live.pc,
-                                if cancelled { " (after a stop)" } else { "" }
-                            );
+                            tracing::warn!(code, cancelled, "stream ended");
                         } else {
-                            tracing::info!("{}: the stream ended: {message}", live.pc);
+                            tracing::info!(code, cancelled, "stream ended");
                         }
                         self.stream_failed = error;
                         prog.step = Step::Ended {
@@ -1170,6 +1168,10 @@ impl eframe::App for ClientApp {
                 let help = self.video_help.lock().clone().filter(|_| black);
                 let env = Env {
                     live: l,
+                    failure: match &self.progress.lock().step {
+                        Step::Ended { error } => error.clone(),
+                        _ => None,
+                    },
                     cfg: &self.cfg,
                     fullscreen: self.fullscreen,
                     path: pc_now.map(|p| p.path.clone()),
@@ -4959,6 +4961,50 @@ mod live_snapshot {
     }
 
     #[test]
+    fn failure_log_records_stage_without_peer_or_payload() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut h = snapshots::build(
+            snapshots::Setup::new(Discovery::default()),
+            egui::vec2(800.0, 600.0),
+            1.0,
+            false,
+        );
+        let ctx = h.ctx.clone();
+        let mut live = crate::stream::tests::dummy_live(&ctx);
+        live.pc = "private-peer".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.events = rx;
+        *h.state().live.lock() = Some(live);
+        tx.send(Event::Failed {
+            stage: "starting".into(),
+            message: "private-payload /Users/example".into(),
+        })
+        .unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || h.state_mut().poll_live(&ctx));
+        let recorded = String::from_utf8(log.0.lock().clone()).unwrap();
+        assert!(recorded.contains("starting"));
+        assert!(!recorded.contains("private-") && !recorded.contains("/Users/"));
+    }
+
+    #[test]
     fn reconnect_stops_when_the_stream_upgrade_is_refused() {
         let mut h = snapshots::build(
             snapshots::Setup::new(Discovery::default()),
@@ -4990,6 +5036,8 @@ mod live_snapshot {
             h.state().view.interrupted,
             Some(crate::stream::Interruption::Failed)
         );
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("403: refused").is_some());
     }
 
     #[test]

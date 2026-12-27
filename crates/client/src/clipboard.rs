@@ -16,7 +16,7 @@
 //! a literal, so ⌘C and ⌘V did harm there instead of copying.
 
 use crate::input::{VK_C, VK_CONTROL, VK_DELETE, VK_INSERT, VK_SHIFT, VK_V, VK_X};
-use latch_core::api::{Ack, Clipboard, CLIPBOARD_PATH};
+use latch_core::api::{Clipboard, CLIPBOARD_PATH};
 use latch_core::{http, CONTROL_PORT};
 use parking_lot::Mutex;
 use std::net::Ipv4Addr;
@@ -437,12 +437,7 @@ fn send(ip: Ipv4Addr, fitted: &Clipboard) -> Result<(), Fail> {
     match r.status {
         200 => Ok(()),
         404 => Err(Fail::Unsupported),
-        _ => Err(Fail::Other(
-            r.parse::<Ack>()
-                .ok()
-                .and_then(|a| a.error)
-                .unwrap_or_else(|| format!("HTTP {}", r.status)),
-        )),
+        _ => Err(Fail::Other(format!("HTTP {}", r.status))),
     }
 }
 
@@ -452,7 +447,7 @@ fn fetch(ip: Ipv4Addr) -> Result<Clipboard, Fail> {
     match r.status {
         200 => r
             .parse::<Clipboard>()
-            .map_err(|e| Fail::Other(e.to_string())),
+            .map_err(|_| Fail::Other("invalid clipboard reply".into())),
         404 => Err(Fail::Unsupported),
         _ => Err(Fail::Other(format!("HTTP {}", r.status))),
     }

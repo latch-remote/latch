@@ -192,6 +192,7 @@ impl Interruption {
 /// What the window knows that the stream screen should show.
 pub struct Env<'a> {
     pub live: &'a Live,
+    pub failure: Option<String>,
     pub cfg: &'a ClientConfig,
     pub fullscreen: bool,
     /// The path as discovery sees it now; fresher than `live.path`.
@@ -821,6 +822,9 @@ impl View {
                                         .font(theme::semibold(theme::text::TITLE))
                                         .color(P.text),
                                 );
+                                if let Some(reason) = &env.failure {
+                                    ui::muted(ui, reason);
+                                }
                                 ui.add_space(space::XS);
                                 ui.horizontal(|ui| {
                                     if ui::primary_button(ui, "Try again").clicked() {
@@ -3719,6 +3723,7 @@ pub(crate) mod tests {
         } = f;
         let env = Env {
             live: live.as_ref().unwrap(),
+            failure: None,
             cfg,
             fullscreen: *fullscreen,
             path: None,
