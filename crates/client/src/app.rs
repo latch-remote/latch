@@ -739,6 +739,7 @@ impl ClientApp {
                                 if self.view.interrupted.is_none() {
                                     self.view.handle_interruption();
                                 }
+                                self.view.set_reconnect_reason(&message);
                             } else {
                                 self.view.interrupted = Some(crate::stream::Interruption::Failed);
                             }
@@ -764,8 +765,11 @@ impl ClientApp {
                             // An explicit end or host-side Stop must never be
                             // answered by automatic takeover.
                             self.view.interrupted = Some(crate::stream::Interruption::Failed);
-                        } else if error && self.view.interrupted.is_none() {
-                            self.view.handle_interruption();
+                        } else if error {
+                            if self.view.interrupted.is_none() {
+                                self.view.handle_interruption();
+                            }
+                            self.view.set_reconnect_reason(&message);
                         }
                         if code != 0 {
                             tracing::warn!(
@@ -4765,6 +4769,7 @@ mod live_snapshot {
                     attempt,
                     deadline: Instant::now(),
                     in_flight: true,
+                    reason: None,
                 },
             ));
             // The action is queued, but the next worker hasn't started yet.
@@ -5061,6 +5066,7 @@ mod live_snapshot {
                         attempt: previous_attempt,
                         deadline: Instant::now(),
                         in_flight: true,
+                        reason: None,
                     },
                 ));
             }
