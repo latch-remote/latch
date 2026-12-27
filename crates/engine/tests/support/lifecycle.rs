@@ -1070,6 +1070,13 @@ fn idle_requests_are_prompt_and_each_encoded_frame_updates_mapping_and_is_sent()
             seen[shard.frame as usize] = true;
         }
     }
+    // One packet can arrive while the rest of its frame is still being sent,
+    // and a frame cut short by stopping does not count as sent.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.frames.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "the keyframe was not sent whole");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     session.stop.store(true, Ordering::Release);
     worker.join().unwrap();
     let display = session.input.lock().display;
