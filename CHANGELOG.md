@@ -48,6 +48,8 @@ GitHub release notes, so each version gets a heading of the form
   a fresh copy of the original text on Mac and Linux hosts.
 - Restart video at a keyframe after a failed UDP batch. Close the control
   connection when a write fails so the session can reconnect.
+- When decoding falls behind, resume at a recent queued keyframe if one
+  is available.
 
 ## 6.1.1 (2026-11-16)
 

@@ -1682,8 +1682,7 @@ const PING_EVERY: Duration = Duration::from_millis(500);
 /// frames it held back all at once, and a decoder that is fast enough works
 /// through them, so the count only has to bound memory. What says the
 /// decoder cannot keep up is the age of the oldest frame waiting
-/// ([`decode_max_age`]): past that the queue is dropped and the stream
-/// restarts at a keyframe, rather than the picture falling further behind.
+/// ([`decode_max_age`]). Past either limit, restart at a fresh keyframe.
 const DECODE_QUEUE: usize = 8;
 /// Three frame intervals, between 12 and 100 ms.
 fn decode_max_age(fps: u32) -> Duration {
@@ -2208,6 +2207,26 @@ struct DecodeQueue {
     route_revision: u64,
     frames: VecDeque<(InFrame, Instant)>,
     want_keyframe: bool,
+}
+
+impl DecodeQueue {
+    fn trim(&mut self, now: Instant, max_age: Duration, dropped: &AtomicU64) {
+        let fresh = |at| now.saturating_duration_since(at) < max_age;
+        let len = self.frames.len();
+        if len <= DECODE_QUEUE && self.frames.front().is_none_or(|(_, at)| fresh(*at)) {
+            return;
+        }
+        let discard = self
+            .frames
+            .iter()
+            .rposition(|(frame, at)| frame.keyframe && fresh(*at))
+            .filter(|&start| len - start <= DECODE_QUEUE)
+            .unwrap_or(len);
+        tracing::warn!(discard, "the decoder fell behind; restarting at a keyframe");
+        self.frames.drain(..discard);
+        self.want_keyframe = self.frames.is_empty();
+        dropped.fetch_add(discard as u64, Ordering::Relaxed);
+    }
 }
 
 impl Inner {
@@ -4202,23 +4221,12 @@ fn deliver_frame(
     arrivals.frame(now);
     let max_age = decode_max_age((1000.0 / inner.stats.lock().frame_budget_ms.max(1.0)) as u32);
     let mut q = inner.queue.lock();
-    if q.frames.len() >= DECODE_QUEUE
-        || q.frames
-            .front()
-            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= max_age)
-    {
-        tracing::warn!("the decoder fell behind; restarting at a keyframe");
-        inner
-            .dropped
-            .fetch_add(q.frames.len() as u64, Ordering::Relaxed);
-        q.frames.clear();
-        q.want_keyframe = true;
-    }
     inner.video_health.lock().last_encoded = Some(now);
     if q.route_revision != inner.relay.lock().revision() {
         return;
     }
     q.frames.push_back((frame, now));
+    q.trim(now, max_age, &inner.dropped);
     drop(q);
     inner.queue_cv.notify_one();
 }
@@ -4462,16 +4470,7 @@ fn decode(
                 if over() {
                     return;
                 }
-                if q.frames
-                    .front()
-                    .is_some_and(|(_, at)| at.elapsed() >= max_age)
-                {
-                    inner
-                        .dropped
-                        .fetch_add(q.frames.len() as u64, Ordering::Relaxed);
-                    q.frames.clear();
-                    q.want_keyframe = true;
-                }
+                q.trim(Instant::now(), max_age, &inner.dropped);
                 if let Some(next) = q.frames.pop_front() {
                     if q.want_keyframe && !next.0.keyframe {
                         inner.dropped.fetch_add(1, Ordering::Relaxed);
@@ -5717,6 +5716,48 @@ mod tests {
             assert_eq!(decode_max_age(fps).as_millis(), ms);
         }
         assert_eq!(decode_max_age(0), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_slow_decoder_can_resume_at_the_newest_fresh_keyframe_in_its_backlog() {
+        let start = Instant::now();
+        for (count, interval) in [(DECODE_QUEUE + 1, 1), (4, 10)] {
+            for fresh in [true, false] {
+                let inner = Arc::new(Inner::new(
+                    mpsc::channel().0,
+                    Arc::default(),
+                    Box::new(|| {}),
+                ));
+                inner.stats.lock().frame_budget_ms = 10.0;
+                for i in 0..count {
+                    let frame = InFrame {
+                        frame: i as u32,
+                        keyframe: i == 0 || (fresh && i == count - 2),
+                        data: vec![],
+                        recovery: false,
+                        host_delay: 0,
+                        assembly: Duration::ZERO,
+                    };
+                    deliver_frame(
+                        &inner,
+                        frame,
+                        &mut Throughput::default(),
+                        &mut Arrivals::default(),
+                        &mut Losses::default(),
+                        start + Duration::from_millis(i as u64 * interval),
+                    );
+                }
+                let queue = inner.queue.lock();
+                assert_eq!(queue.want_keyframe, !fresh);
+                let remaining: Vec<_> = queue.frames.iter().map(|(f, _)| f.frame).collect();
+                let keep = if fresh { 2 } else { 0 };
+                assert_eq!(
+                    remaining,
+                    ((count - keep) as u32..count as u32).collect::<Vec<_>>()
+                );
+                assert_eq!(inner.dropped.load(Ordering::Relaxed), (count - keep) as u64);
+            }
+        }
     }
 
     #[test]
