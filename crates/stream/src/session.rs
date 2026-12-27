@@ -3227,7 +3227,9 @@ fn control_loop_observed(
                 }
             })
     });
-    if reader.is_err() {
+    // Stop can shut down the socket during reader setup. Let the normal
+    // stop path below finish silently, including during codec fallback.
+    if reader.is_err() && !inner.stopping() {
         return Outcome::Failed(
             "connecting".into(),
             "could not start the stream control reader".into(),
