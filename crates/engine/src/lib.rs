@@ -33,6 +33,14 @@ pub mod mac;
 #[cfg(windows)]
 pub mod windows;
 
+// Exercise Windows session and capture decisions without a native desktop.
+#[cfg(all(test, not(windows)))]
+#[path = "windows/elevated/broker.rs"]
+mod windows_broker;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/capture/fallback.rs"]
+mod windows_fallback;
+
 #[cfg(all(test, target_os = "macos"))]
 #[path = "linux/x11.rs"]
 mod x11_bootstrap_tests;
