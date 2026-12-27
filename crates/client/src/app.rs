@@ -837,15 +837,19 @@ impl ClientApp {
                 if self.view.interrupted.is_some() && !prog.cancel {
                     // Retain in-stream view to show interruption overlay until user acts
                 } else {
-                    if !ended {
-                        prog.step = Step::Ended { error: None };
+                    // Reconnect now may already have launched a replacement
+                    // while this finished session still owns the last frame.
+                    if live.generation == prog.generation {
+                        if !ended {
+                            prog.step = Step::Ended { error: None };
+                        }
+                        fullscreen = fullscreen_when_finished(
+                            self.reconnect.is_some(),
+                            &mut self.fullscreen_after,
+                        );
                     }
                     self.view.reset(ctx, Some(live));
                     *guard = None;
-                    fullscreen = fullscreen_when_finished(
-                        self.reconnect.is_some(),
-                        &mut self.fullscreen_after,
-                    );
                 }
             } else if ended && self.view.interrupted.is_none() {
                 live.session.stop();
@@ -4790,6 +4794,48 @@ mod live_snapshot {
                 "the host supplied no visible picture: {problem:?}"
             );
         }
+    }
+
+    #[test]
+    fn retiring_a_taken_over_stream_cannot_end_a_new_connection() {
+        let mut h = snapshots::build(
+            snapshots::Setup::new(Discovery::default()),
+            egui::vec2(800.0, 600.0),
+            1.0,
+            false,
+        );
+        let ctx = h.ctx.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let old = crate::stream::tests::live_to(
+            &ctx,
+            latch_stream::Server {
+                address: addr.ip(),
+                port: addr.port(),
+            },
+            (1280, 720, 60),
+        );
+        old.session.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !old.session.finished() {
+            assert!(Instant::now() < deadline, "session did not stop");
+            std::thread::yield_now();
+        }
+        // Reconnect now cleared the takeover overlay. The new worker is
+        // running, but hasn't published its own Live yet.
+        {
+            let mut progress = h.state().progress.lock();
+            progress.generation = old.generation + 1;
+            progress.step = Step::Launching;
+        }
+        *h.state().live.lock() = Some(old);
+        h.state_mut().fullscreen_after = Some(false);
+        h.state_mut().fullscreen = true;
+        h.state_mut().poll_live(&ctx);
+        assert!(h.state().live.lock().is_none());
+        assert_eq!(h.state().progress.lock().step, Step::Launching);
+        assert!(h.state().fullscreen);
+        assert_eq!(h.state().fullscreen_after, Some(false));
     }
 
     #[test]
