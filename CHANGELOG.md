@@ -21,6 +21,9 @@ GitHub release notes, so each version gets a heading of the form
   files, and exit with status 2 for configuration mistakes.
 - Hold early relay traffic until both lanes finish setup. Discard it if the
   connection times out or is cancelled.
+- Keep the host running when a viewer reports an impossible round-trip time,
+  and refuse cursor and picture sizes outside the protocol in the viewer.
+- Stop writing typed text and key codes to the host log when input fails.
 - Fix stretched letter spacing in wrapped menu help text.
 - Keep a paste at the start of a stream from echoing back over the viewer's
   clipboard. Discard pending text when the host copies an image or files,

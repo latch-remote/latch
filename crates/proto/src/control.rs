@@ -74,6 +74,11 @@ pub fn coded_pixels(width: u32, height: u32) -> u64 {
     u64::from(width.next_multiple_of(16)) * u64::from(height.next_multiple_of(16))
 }
 
+/// Longest time a [`Report`] can carry: one minute, in milliseconds.
+const MAX_REPORT_MS: f32 = 60_000.0;
+/// Longest side of a [`CursorShape`].
+pub const MAX_CURSOR_SIDE: u32 = 96;
+
 /// A video codec, as named on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Codec {
@@ -333,6 +338,28 @@ pub struct Report {
     pub socket_receive_bytes: usize,
 }
 
+impl Report {
+    /// JSON numbers can exceed what the bitrate controller can turn into a
+    /// `Duration`. Bound them once, where they enter from the peer.
+    fn bounded(mut self) -> Self {
+        // An impossible round trip is no measurement, which 0 already means.
+        if !(0.0..=MAX_REPORT_MS).contains(&self.rtt_ms) {
+            self.rtt_ms = 0.0;
+        }
+        for ms in [
+            &mut self.decode_ms,
+            &mut self.queue_ms,
+            &mut self.pacing_queue_ms,
+        ] {
+            *ms = ms.clamp(0.0, MAX_REPORT_MS);
+        }
+        self.loss_pct = self.loss_pct.clamp(0.0, 100.0);
+        self.unrecovered_loss_pct = self.unrecovered_loss_pct.map(|loss| loss.clamp(0.0, 100.0));
+        self.fps = self.fps.clamp(0.0, MAX_FPS as f32);
+        self
+    }
+}
+
 /// A pointer shape sent by the host to the viewer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorShape {
@@ -358,9 +385,18 @@ impl CursorShape {
         }
     }
 
-    /// Decodes the straight-RGBA pixel buffer.
+    /// Decodes the straight-RGBA pixel buffer, which holds exactly
+    /// `width` × `height` pixels.
     pub fn decode_rgba(&self) -> Result<Vec<u8>, &'static str> {
-        crate::base64::decode(&self.rgba)
+        let sides = 1..=MAX_CURSOR_SIDE;
+        if !sides.contains(&self.width) || !sides.contains(&self.height) {
+            return Err("invalid cursor size");
+        }
+        let rgba = crate::base64::decode(&self.rgba)?;
+        if rgba.len() != (self.width * self.height * 4) as usize {
+            return Err("invalid cursor length");
+        }
+        Ok(rgba)
     }
 }
 
@@ -572,7 +608,11 @@ pub fn read_message(r: &mut impl Read) -> std::io::Result<Message> {
             Message::Keepalive
         }
         4 => Message::Notice(serde_json::from_slice(&bytes[1..]).map_err(invalid)?),
-        5 => Message::Report(serde_json::from_slice(&bytes[1..]).map_err(invalid)?),
+        5 => Message::Report(
+            serde_json::from_slice::<Report>(&bytes[1..])
+                .map_err(invalid)?
+                .bounded(),
+        ),
         6 => Message::Cursor(serde_json::from_slice(&bytes[1..]).map_err(invalid)?),
         7 => Message::DrawCursor(serde_json::from_slice(&bytes[1..]).map_err(invalid)?),
         9 => Message::Path(serde_json::from_slice(&bytes[1..]).map_err(invalid)?),
@@ -634,6 +674,68 @@ mod tests {
             ]
         );
         assert_eq!(serde_json::to_string(&Codec::Av1).unwrap(), "\"av1\"");
+    }
+
+    fn received(kind: u8, json: &str) -> std::io::Result<Message> {
+        let mut bytes = ((json.len() + 1) as u32).to_le_bytes().to_vec();
+        bytes.push(kind);
+        bytes.extend(json.as_bytes());
+        read_message(&mut bytes.as_slice())
+    }
+
+    #[test]
+    fn a_received_report_is_bounded_and_an_ordinary_one_is_unchanged() {
+        for (value, loss, ms) in [
+            ("3e38", 100.0, MAX_REPORT_MS),
+            ("1e300", 100.0, MAX_REPORT_MS),
+            ("-3e38", 0.0, 0.0),
+        ] {
+            let json = format!(
+                r#"{{"fps":{value},"loss_pct":{value},"decode_ms":{value},"rtt_ms":{value},
+                    "unrecovered_loss_pct":{value},"queue_ms":{value},"pacing_queue_ms":{value}}}"#
+            );
+            let Message::Report(report) = received(5, &json).unwrap() else {
+                panic!("not a report");
+            };
+            assert_eq!(report.rtt_ms, 0.0, "{value} is no round trip");
+            assert_eq!(
+                (report.loss_pct, report.unrecovered_loss_pct),
+                (loss, Some(loss))
+            );
+            assert_eq!(
+                (report.decode_ms, report.queue_ms, report.pacing_queue_ms),
+                (ms, ms, ms)
+            );
+            assert!((0.0..=MAX_FPS as f32).contains(&report.fps));
+        }
+        let ordinary = Message::Report(Report {
+            fps: 59.9,
+            loss_pct: 1.5,
+            decode_ms: 4.0,
+            rtt_ms: 280.0,
+            ..Default::default()
+        });
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &ordinary).unwrap();
+        assert_eq!(read_message(&mut bytes.as_slice()).unwrap(), ordinary);
+    }
+
+    #[test]
+    fn a_cursor_shape_must_hold_the_pixels_it_names() {
+        let shape = CursorShape::new(1, 2, 2, 0, 0, &[255; 16]);
+        assert_eq!(shape.decode_rgba().unwrap(), [255; 16]);
+        // The last pair's pixel count wraps to zero in 64 bits.
+        for (width, height) in [(0, 0), (0, 2), (2, 3), (97, 1), (1 << 31, 1 << 31)] {
+            for rgba in [String::new(), shape.rgba.clone()] {
+                let bad = CursorShape {
+                    width,
+                    height,
+                    rgba,
+                    ..shape.clone()
+                };
+                assert!(bad.decode_rgba().is_err(), "{width} x {height}");
+            }
+        }
     }
 
     #[test]

@@ -1885,24 +1885,15 @@ impl View {
         };
         let texture = match &self.cursor_texture {
             Some((serial, handle)) if *serial == shape.serial => Some(handle.clone()),
-            _ => {
-                if let Ok(rgba) = latch_proto::base64::decode(&shape.rgba) {
-                    if rgba.len() == (shape.width as usize) * (shape.height as usize) * 4 {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [shape.width as usize, shape.height as usize],
-                            &rgba,
-                        );
-                        let handle =
-                            ctx.load_texture("host-cursor", image, egui::TextureOptions::LINEAR);
-                        self.cursor_texture = Some((shape.serial, handle.clone()));
-                        Some(handle)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            _ => shape.decode_rgba().ok().map(|rgba| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [shape.width as usize, shape.height as usize],
+                    &rgba,
+                );
+                let handle = ctx.load_texture("host-cursor", image, egui::TextureOptions::LINEAR);
+                self.cursor_texture = Some((shape.serial, handle.clone()));
+                handle
+            }),
         };
         if let Some(texture) = texture {
             let rect = host_cursor_rect(
@@ -3349,6 +3340,8 @@ pub(crate) mod tests {
         for invalid in [
             "base64",
             "length",
+            "empty",
+            "overflow",
             "missing",
             "geometry",
             "off-output",
@@ -3359,6 +3352,11 @@ pub(crate) mod tests {
                 shape.rgba = "?".into();
             }
             if invalid == "length" {
+                shape.rgba.clear();
+            }
+            if invalid == "empty" || invalid == "overflow" {
+                let side = if invalid == "empty" { 0 } else { 1 << 31 };
+                (shape.width, shape.height) = (side, side);
                 shape.rgba.clear();
             }
             let cursor = CursorState {
