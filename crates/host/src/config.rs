@@ -102,10 +102,6 @@ impl HostConfig {
     /// or is empty (an editor saving in place truncates it first), and the
     /// file left alone. Defaults mean remote power on and no prep command.
     pub fn try_load() -> anyhow::Result<Self> {
-        let path = latch_core::config::data_dir()?.join(FILE);
-        if std::fs::read_to_string(&path).is_ok_and(|text| text.trim().is_empty()) {
-            anyhow::bail!("{} is empty", path.display());
-        }
         latch_core::config::try_load(FILE)
     }
     /// Update the window's settings, preserving prep commands edited on disk.

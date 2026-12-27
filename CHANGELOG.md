@@ -15,6 +15,9 @@ GitHub release notes, so each version gets a heading of the form
 - Keep Windows mouse and keyboard input responsive when a foreground game
   denies cursor confinement, including through the elevated input helper.
 - Fix stretched letter spacing in wrapped menu help text.
+- Point to the line and column of invalid settings without copying private
+  settings or folder names into the log. Keep the last working host settings
+  during an in-place save.
 - Keep a paste at the start of a stream from echoing back over the viewer's
   clipboard. Discard pending text when the host copies an image or files,
   and show how many bytes were copied when Latch shortens a long paste.
