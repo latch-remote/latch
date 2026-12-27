@@ -785,6 +785,73 @@ mod tests {
     }
 
     #[test]
+    fn recorded_mac_ltr_sps_covers_peak_live_references() {
+        // M3 Pro, LATCH_MAC_LTR=1, 60 synthetic H.264 High pictures. FFmpeg
+        // counted both short and long references in the live DPB (docs/ENGINE.md).
+        let peak = 15;
+        let nal = hex("27640015ac131410050669a80808083c20108420");
+        let before = h264_sps(&nal).unwrap();
+        assert_eq!(before.reference_frames, peak);
+        let input = unit(&nal);
+        let output = low_delay(&input, Format::H264);
+        assert_eq!(output.as_ref(), input);
+        let after = h264_sps(&output[4..]).unwrap();
+        assert_eq!(after.reference_frames, before.reference_frames);
+        assert!(after.buffering.unwrap() >= peak);
+    }
+
+    fn bits(bytes: &[u8], range: Range<usize>) -> Vec<bool> {
+        range
+            .map(|i| bytes[i / 8] & (0x80 >> (i % 8)) != 0)
+            .collect()
+    }
+
+    fn check_rewritten_nal(format: Format, original: &[u8], fixed: &[u8]) {
+        match format {
+            Format::H264 => {
+                assert_eq!(original[0], fixed[0]);
+                let before = parse_h264(original).unwrap();
+                let after = parse_h264(fixed).unwrap();
+                assert_eq!(
+                    after.info,
+                    H264Sps {
+                        vui: true,
+                        reorder_frames: Some(0),
+                        buffering: Some(before.info.reference_frames.max(1)),
+                        ..before.info
+                    }
+                );
+                // Includes scaling lists, timing and HRD that H264Sps skips.
+                // The restriction is the last field before rbsp_trailing_bits.
+                let prefix = 0..before.replace.start;
+                assert_eq!(
+                    bits(&before.bytes, prefix.clone()),
+                    bits(&after.bytes, prefix)
+                );
+            }
+            Format::Hevc => {
+                assert_eq!(original[..2], fixed[..2]);
+                let before = parse_hevc(original).unwrap();
+                let after = parse_hevc(fixed).unwrap();
+                assert_eq!(before.ordering.len(), after.ordering.len());
+                for (a, b) in before.ordering.iter().zip(&after.ordering) {
+                    assert_eq!(
+                        (b.buffering, b.reorder_pics, b.latency_increase_plus1),
+                        (a.buffering, 0, 1)
+                    );
+                }
+                // Compare unescaped syntax on both sides of the variable-length
+                // edit, including fields the ordering parser never interprets.
+                let prefix = |p: &Hevc| bits(&p.bytes, 0..p.replace.start);
+                let suffix =
+                    |p: &Hevc| bits(&p.bytes, p.replace.end..content_bits(&p.bytes).unwrap());
+                assert_eq!(prefix(&before), prefix(&after));
+                assert_eq!(suffix(&before), suffix(&after));
+            }
+        }
+    }
+
+    #[test]
     fn recorded_parameter_set_mutations_are_bounded_and_reparse() {
         let mut seeds = vec![
             (Format::H264, hex("2742c015ab4187f08c44d404040408")),
@@ -801,7 +868,31 @@ mod tests {
                 }
             }
         }
+        // The probe SPS with unspecified latency, and a VPS with two
+        // sublayer level IDs and three distinct, explicitly signalled DPBs.
+        for (seed, capacities) in [
+            (
+                "42010101600000030090000003000003003ca008080405964e4932b9a02000000300200000030321",
+                &[4][..],
+            ),
+            (
+                "40010c05ffff01600000030090000003000003003c50003c3cade5c090",
+                &[2, 3, 5][..],
+            ),
+        ] {
+            let nal = hex(seed);
+            let ordering = hevc_ordering(&nal).unwrap();
+            assert_eq!(
+                ordering.iter().map(|o| o.buffering).collect::<Vec<_>>(),
+                capacities
+            );
+            let fixed = hevc_low_delay(&nal).unwrap();
+            assert_ne!(fixed.as_ref(), nal);
+            check_rewritten_nal(Format::Hevc, &nal, &fixed);
+            seeds.push((Format::Hevc, nal));
+        }
         let mut state = 17u32;
+        let (mut h264, mut hevc) = (0, 0);
         for (format, seed) in seeds {
             for iteration in 0..1024 {
                 state ^= state << 13;
@@ -824,21 +915,27 @@ mod tests {
                 let input = unit(&nal);
                 let output = low_delay(&input, format);
                 assert!(output.len() <= input.len() * 2 + 128);
-                if output.as_ref() != input {
-                    for nal in crate::h264::nal::nal_units(&output) {
+                if output.as_ref() == input {
+                    continue;
+                }
+                // Mutations can introduce start codes. Match each output to
+                // its own input NAL and count actual rewrites only.
+                let originals = crate::h264::nal::nal_units(&input);
+                let rewritten = crate::h264::nal::nal_units(&output);
+                assert_eq!(originals.len(), rewritten.len());
+                for (original, fixed) in originals.into_iter().zip(rewritten) {
+                    if original != fixed {
+                        check_rewritten_nal(format, original, fixed);
                         match format {
-                            Format::H264 if nal[0] & 31 == 7 => {
-                                h264_sps(nal).unwrap();
-                            }
-                            Format::Hevc if matches!((nal[0] >> 1) & 63, 32 | 33) => {
-                                hevc_ordering(nal).unwrap();
-                            }
-                            _ => {}
+                            Format::H264 => h264 += 1,
+                            Format::Hevc => hevc += 1,
                         }
                     }
                 }
             }
         }
+        assert!(h264 >= 100, "only {h264} H.264 rewrites");
+        assert!(hevc >= 100, "only {hevc} HEVC rewrites");
     }
 
     fn restriction(nal: &[u8], reorder: u32, buffering: u32) -> Vec<u8> {
@@ -1110,27 +1207,7 @@ mod tests {
                     continue;
                 }
                 let fixed = hevc_low_delay(nal).unwrap();
-                let after = parse_hevc(&fixed).unwrap();
-                assert_eq!(before.ordering.len(), after.ordering.len());
-                for (a, b) in before.ordering.iter().zip(&after.ordering) {
-                    assert_eq!(
-                        (b.buffering, b.reorder_pics, b.latency_increase_plus1),
-                        (a.buffering, 0, 1)
-                    );
-                }
-                let mut a = Bits::default();
-                let mut b = Bits::default();
-                copy_bits(
-                    &mut a,
-                    &before.bytes,
-                    before.replace.end..content_bits(&before.bytes).unwrap(),
-                );
-                copy_bits(
-                    &mut b,
-                    &after.bytes,
-                    after.replace.end..content_bits(&after.bytes).unwrap(),
-                );
-                assert_eq!((a.len, a.bytes), (b.len, b.bytes));
+                check_rewritten_nal(Format::Hevc, nal, &fixed);
                 assert!(matches!(hevc_low_delay(&fixed).unwrap(), Cow::Borrowed(_)));
                 for cut in 0..=2 {
                     assert!(hevc_ordering(&nal[..cut]).is_err());
