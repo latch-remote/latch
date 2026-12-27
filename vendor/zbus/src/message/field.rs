@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use serde::{
-    de::{Deserialize, Deserializer, Error},
+    de::Error,
     ser::{Serialize, Serializer},
 };
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -40,6 +40,8 @@ pub(crate) enum FieldCode {
     Signature = 8,
     /// Code for [`Field::UnixFDs`](enum.Field.html#variant.UnixFDs)
     UnixFDs = 9,
+    #[serde(other)]
+    Unknown,
 }
 
 assert_impl_all!(FieldCode: Send, Sync, Unpin);
@@ -123,45 +125,40 @@ impl<'f> Serialize for Field<'f> {
     }
 }
 
-impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let (code, value) = <(FieldCode, Value<'_>)>::deserialize(deserializer)?;
-        Ok(match code {
-            FieldCode::Path => Field::Path(ObjectPath::try_from(value).map_err(D::Error::custom)?),
+impl<'f> Field<'f> {
+    pub(super) fn decode<E: Error>(code: FieldCode, value: Value<'f>) -> Result<Option<Self>, E> {
+        Ok(Some(match code {
+            FieldCode::Unknown => return Ok(None),
+            FieldCode::Path => Field::Path(ObjectPath::try_from(value).map_err(E::custom)?),
             FieldCode::Interface => {
-                Field::Interface(InterfaceName::try_from(value).map_err(D::Error::custom)?)
+                Field::Interface(InterfaceName::try_from(value).map_err(E::custom)?)
             }
-            FieldCode::Member => {
-                Field::Member(MemberName::try_from(value).map_err(D::Error::custom)?)
-            }
+            FieldCode::Member => Field::Member(MemberName::try_from(value).map_err(E::custom)?),
             FieldCode::ErrorName => Field::ErrorName(
                 ErrorName::try_from(value)
                     .map(Into::into)
-                    .map_err(D::Error::custom)?,
+                    .map_err(E::custom)?,
             ),
             FieldCode::ReplySerial => {
                 let value = u32::try_from(value)
-                    .map_err(D::Error::custom)
-                    .and_then(|v| v.try_into().map_err(D::Error::custom))?;
+                    .map_err(E::custom)
+                    .and_then(|v| v.try_into().map_err(E::custom))?;
                 Field::ReplySerial(value)
             }
             FieldCode::Destination => Field::Destination(
                 BusName::try_from(value)
                     .map(Into::into)
-                    .map_err(D::Error::custom)?,
+                    .map_err(E::custom)?,
             ),
             FieldCode::Sender => Field::Sender(
                 UniqueName::try_from(value)
                     .map(Into::into)
-                    .map_err(D::Error::custom)?,
+                    .map_err(E::custom)?,
             ),
             FieldCode::Signature => {
-                Field::Signature(Signature::try_from(value).map_err(D::Error::custom)?)
+                Field::Signature(Signature::try_from(value).map_err(E::custom)?)
             }
-            FieldCode::UnixFDs => Field::UnixFDs(u32::try_from(value).map_err(D::Error::custom)?),
-        })
+            FieldCode::UnixFDs => Field::UnixFDs(u32::try_from(value).map_err(E::custom)?),
+        }))
     }
 }

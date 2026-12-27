@@ -1,8 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use static_assertions::assert_impl_all;
 use std::num::NonZeroU32;
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{ObjectPath, Signature, Type};
+use zvariant::{ObjectPath, Signature, Type, Value};
 
 use crate::{
     message::{Field, FieldCode, Header, Message},
@@ -15,8 +18,38 @@ const MAX_FIELDS_IN_MESSAGE: usize = 16;
 /// A collection of [`Field`] instances.
 ///
 /// [`Field`]: enum.Field.html
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
-pub(crate) struct Fields<'m>(#[serde(borrow)] Vec<Field<'m>>);
+#[derive(Debug, Clone, Serialize, Type)]
+pub(crate) struct Fields<'m>(Vec<Field<'m>>);
+
+impl<'de: 'm, 'm> Deserialize<'de> for Fields<'m> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_seq(FieldsVisitor)
+    }
+}
+
+struct FieldsVisitor;
+
+impl<'de> Visitor<'de> for FieldsVisitor {
+    type Value = Fields<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("D-Bus header fields")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut fields = Fields::new();
+        // Consume each complete variant, including extensions, before reading the next field.
+        while let Some((code, value)) = seq.next_element::<(FieldCode, Value<'_>)>()? {
+            if let Some(field) = Field::decode(code, value)? {
+                fields.add(field);
+            }
+        }
+        Ok(fields)
+    }
+}
 
 assert_impl_all!(Fields<'_>: Send, Sync, Unpin);
 

@@ -123,6 +123,7 @@ assert_impl_all!(Flags: Send, Sync, Unpin);
 pub struct PrimaryHeader {
     endian_sig: EndianSig,
     msg_type: Type,
+    #[serde(deserialize_with = "deserialize_flags")]
     flags: BitFlags<Flags>,
     protocol_version: u8,
     body_len: u32,
@@ -130,6 +131,11 @@ pub struct PrimaryHeader {
 }
 
 assert_impl_all!(PrimaryHeader: Send, Sync, Unpin);
+
+// The D-Bus specification requires receivers to ignore unknown flag bits.
+fn deserialize_flags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BitFlags<Flags>, D::Error> {
+    u8::deserialize(d).map(BitFlags::from_bits_truncate)
+}
 
 impl PrimaryHeader {
     /// Create a new `PrimaryHeader` instance.
