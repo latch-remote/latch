@@ -4755,13 +4755,16 @@ pub(crate) mod tests {
         for &(size, ppp) in &MATRIX {
             for in_flight in [false, true] {
                 let mut h = recovery_fixture(size, ppp, in_flight, false);
-                h.run_steps(1);
-                for label in ["Reconnect now", "Stop"] {
-                    assert_inside(
-                        label,
-                        node_rect(&h.get_by_label(label)),
-                        Rect::from_min_size(Pos2::ZERO, size),
-                    );
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                for reason in ["", latch_proto::control::end::DESKTOP_UNAVAILABLE] {
+                    h.state_mut().view.set_reconnect_reason(reason);
+                    h.run_steps(2);
+                    if !reason.is_empty() {
+                        assert_inside(reason, node_rect(&h.get_by_label(reason)), screen);
+                    }
+                    for label in ["Reconnect now", "Stop"] {
+                        assert_inside(label, node_rect(&h.get_by_label(label)), screen);
+                    }
                 }
             }
         }
@@ -4780,6 +4783,16 @@ pub(crate) mod tests {
                     "reconnect-waiting"
                 };
                 save(h.render().unwrap(), &file_name("stream", name, size, ppp));
+                if !in_flight {
+                    h.state_mut()
+                        .view
+                        .set_reconnect_reason(latch_proto::control::end::DESKTOP_UNAVAILABLE);
+                    h.run_steps(2);
+                    save(
+                        h.render().unwrap(),
+                        &file_name("stream", "reconnect-locked", size, ppp),
+                    );
+                }
             }
         }
     }
