@@ -88,11 +88,12 @@ Knowing the model makes a report more useful.
 - **Windows setup** elevates once and runs only a copy in
   `%ProgramFiles%\Latch\Setup` whose SHA-256 matches the running file.
 - **Controlling administrator windows on Windows is optional and off by
-  default.** Turned on, an elevated helper injects the viewer's input, and
-  it answers only the installed `latch-host.exe` in the same session. That
-  narrows, but does not remove, a route by which another program running
-  as the same user could send input to an elevated window; leave it off
-  if that matters on your PC.
+  default.** When enabled, a SYSTEM helper lets viewers control elevated
+  windows, see the lock screen and answer administrator prompts. It checks
+  the host's installed path, session and user SID. Any program running as
+  that user could manipulate or replace the host and exercise the same
+  control. Leave the [helper](docs/WINDOWS.md#windows-that-run-as-administrator)
+  off unless you accept this risk.
 
 Local control checks the private per-user token before collecting request
 bodies, including update uploads. Only an empty status request is allowed

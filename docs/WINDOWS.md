@@ -27,7 +27,8 @@ built-in streaming engine that captures and streams the desktop.
 - A signed-in desktop session and a monitor, dummy plug, or optional
   [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
   Latch configures that driver if already installed; it does not install it.
-  Logged-out sessions and the secure desktop cannot be streamed.
+  The host stops when you sign out. A locked session can still stream
+  with the [optional helper](#windows-that-run-as-administrator).
 - [Tailscale](https://tailscale.com/download/windows), signed in with the
   same account as the Mac
 - Wired Ethernet if you want to wake the PC from the Mac
@@ -69,7 +70,7 @@ built-in streaming engine that captures and streams the desktop.
    - only when **Control windows that run as administrator** is enabled,
      copies the checked `latch-host.exe` into `%ProgramFiles%\Latch\Input`
      and registers the `LatchInput` task, which runs that copy with
-     `--input-helper` as the user who ran setup, elevated (see
+     `--input-helper` as LocalSystem (see
      [Windows that run as administrator](#windows-that-run-as-administrator));
    - adds firewall rules: TCP 47850 inbound and UDP 47850 inbound for
      `latch-host.exe` from Tailscale's `100.64.0.0/10` and
@@ -97,13 +98,11 @@ built-in streaming engine that captures and streams the desktop.
    If the prompt is declined, the tab says an administrator's approval is
    needed and offers **Try again**.
 
-   Run setup at the PC, not through a stream. Windows shows the
-   administrator prompt on its secure desktop, which a stream can neither
-   show nor click, so a viewer would see a frozen picture until someone at
-   the PC answered it; setup may also restart the network card and the
-   virtual display, which ends the stream. While a viewer is connected the
-   first click only says so, and a second click within two minutes runs
-   setup anyway.
+   Run setup at the PC. Until the helper is installed, someone there must
+   answer the administrator prompt. Setup can also stop the helper or
+   restart the network card or virtual display, interrupting a stream.
+   While a viewer is connected, the first click warns you. A second click
+   within two minutes runs setup.
 3. The Sharing tab says **Shared** with a green dot. Leave the window
    closed; the service keeps running.
 
@@ -143,35 +142,42 @@ it. Turning it off also requires setup, which stops and removes `LatchInput`.
 Existing installs with that task keep it enabled on upgrade, once, so working
 setups do not silently lose input; the switch shows that choice.
 
-While enabled, **any program running as you on this PC can control your
-administrator windows too**. This is a deliberate relaxation of Windows'
-normal integrity boundary, not a UAC bypass for other users or the secure
-desktop. Leave it off unless you need it.
+**Any program running as you on this PC could use your Latch to answer
+administrator prompts and control the lock screen.** Leave this option off
+unless you trust the programs running under your account and the viewers
+you admit. The helper does not sign you in or supply a password.
 
-Each stream starts the task asynchronously. It runs the protected copy in
-`%ProgramFiles%\Latch\Input`. Until it answers the host injects normally;
-stream startup never waits for elevation. The helper releases held keys and
-buttons when the pipe closes and exits within about ten idle seconds (five
-seconds of grace plus its five-second idle check), allowing quick reconnects.
-It is not a logon task or a continuously running service.
+Run setup again to upgrade an older input-only helper. Setup records the
+requesting user's Windows security identifier (SID) and installed host path
+in `%ProgramFiles%\Latch\Input`. If another administrator approves the
+prompt, setup still uses the requesting user's account and setting. Run
+setup again after moving the host executable.
 
-Both ends check the other process's image path. The helper uses
-`GetNamedPipeClientProcessId` and compares the image to the installed
-`latch-host.exe` path recorded by setup in its administrator-protected folder;
-it also checks the Windows session. This narrows the same-user route but does
-not close it: programs running as you can manipulate your unelevated host.
-The secure desktop, sign-in and lock screens remain inaccessible.
+When a stream needs the helper, the `LatchInput` task starts a LocalSystem
+broker in session zero. It starts one agent per session running the approved
+user's host. Both ends of the local pipe check the other process's account,
+session and executable path. The agent releases held input on disconnect
+and exits after about five to ten idle seconds.
 
-Updates replace the user's host copy. Run setup again if its install path
-changes or if `service.log` reports an incompatible helper.
+During an administrator prompt or lock, the agent sends frames to the host
+through shared memory. The host resumes direct capture when Windows allows
+it and retries any deferred display change. If the helper cannot provide a
+picture, the viewer may need to reconnect. Unlock the PC or answer the
+prompt there to let capture resume.
+
+The toolbar's **Ctrl+Alt+Delete** action uses Windows `SendSAS`. If the
+machine has no `SoftwareSASGeneration` policy, setup sets it to allow
+services to send secure attention. Setup respects an existing policy.
+Disabling the helper or uninstalling Latch removes the value only if setup
+created it and it still matches the value setup wrote.
 
 ## Troubleshooting
 
 **The mouse does not move over some windows:** those windows may run as
 administrator. If you accept the same-user risk described above, turn on
 **Control windows that run as administrator** in Sharing, then click
-**Set up as administrator**. UAC prompts on the secure desktop cannot be
-controlled even with this enabled.
+**Set up as administrator**. If only administrator prompts and the lock
+screen are unavailable, rerun setup to replace an older input-only helper.
 
 **Local control:** the window sends a per-user `local-control-token` from
 Latch's data directory. On Unix it is created with mode 0600. On Windows the
