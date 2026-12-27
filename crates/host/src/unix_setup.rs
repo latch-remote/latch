@@ -831,7 +831,8 @@ fn write_launch_agent(exe: &Path) -> Result<bool> {
     if fs::read_to_string(&path).is_ok_and(|have| have == plist) {
         return Ok(false);
     }
-    fs::write(&path, plist)?;
+    use std::io::Write;
+    crate::publish_file(&path, |file| file.write_all(plist.as_bytes()))?;
     Ok(true)
 }
 
