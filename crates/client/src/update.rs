@@ -911,17 +911,21 @@ fn spawn_desktop(
 
 /// Recheck cached assets before using them: an interrupted download or a
 /// modified cache must never become an executable update.
-fn fetch_asset(rel: &Release, name: &str) -> Result<File> {
+fn fetch_asset<T>(
+    rel: &Release,
+    name: &str,
+    read: impl Fn(&update::Asset, &Path) -> Result<T>,
+) -> Result<T> {
     let asset = rel
         .asset(name)
         .ok_or_else(|| anyhow!("release {} has no {name}", rel.tag))?;
     update::require_digest(asset)?;
     let dest = updates_dir(rel)?.join(name);
-    if let Ok(file) = update::verified_file(asset, &dest) {
-        return Ok(file);
+    if let Ok(verified) = read(asset, &dest) {
+        return Ok(verified);
     }
     update::download(asset, None, &dest)?;
-    update::verified_file(asset, &dest)
+    read(asset, &dest)
 }
 
 /// The `.app` this executable runs from, when it does.
@@ -1001,7 +1005,7 @@ fn prepare_self(rel: &Release) -> Result<Option<Version>> {
     if rel.asset(MAC_ASSET).is_none() {
         return Err(anyhow!("release {} has no {MAC_ASSET}", rel.tag).context(Unusable));
     }
-    let tarball = fetch_asset(rel, MAC_ASSET)?;
+    let tarball = fetch_asset(rel, MAC_ASSET, update::verified_file)?;
     let scratch = updates_dir(rel)?.join(format!("unpacked-{:016x}", rand::random::<u64>()));
     prepare_in(&scratch, tarball, &rel.version).map(Some)
 }
@@ -1100,7 +1104,7 @@ fn clean_stage(bundle: &Path, name: &str) -> std::io::Result<()> {
 /// is safe while we are still up.
 fn install_self(rel: &Release, original: Option<&Path>) -> Result<()> {
     let bundle = original.context("not running from an app bundle")?;
-    let tarball = fetch_asset(rel, MAC_ASSET)?;
+    let tarball = fetch_asset(rel, MAC_ASSET, update::verified_file)?;
     // Another window may have completed the swap while we were downloading.
     // Serialize the final check, swap and relaunch across local processes.
     let _guard = latch_core::config::lock_config("mac-update")?;
@@ -1263,17 +1267,7 @@ fn relaunch_command(
 
 /// Fetch the independently published host executable, checking its own digest.
 pub(crate) fn host_exe(rel: &Release) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    let asset = rel.asset(HOST_EXE).context("missing host executable")?;
-    fetch_asset(rel, HOST_EXE)?
-        .take(asset.size.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 == asset.size
-            && asset.sha256.as_deref() == Some(&update::sha256_hex(&bytes)),
-        "the host download changed while reading it"
-    );
+    let bytes = fetch_asset(rel, HOST_EXE, update::verified_bytes)?;
     if bytes.len() < 1024 * 1024 {
         bail!("the release holds no complete {HOST_EXE}");
     }

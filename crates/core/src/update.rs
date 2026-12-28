@@ -301,23 +301,41 @@ fn download_with(
 /// download is only as trustworthy as this check: the file may have been
 /// truncated or replaced since it was written.
 pub fn verify_asset(asset: &Asset, path: &Path) -> Result<()> {
-    verified_file(asset, path).map(drop)
+    copy_verified(asset, path, &mut std::io::sink()).map(drop)
 }
 
 /// Keep the checked file open across cache replacements. Reopening by
 /// name after verification could read a different build of the same tag.
 pub fn verified_file(asset: &Asset, path: &Path) -> Result<std::fs::File> {
+    let mut file = copy_verified(asset, path, &mut std::io::sink())?;
+    file.rewind()?;
+    Ok(file)
+}
+
+/// The host uploader already needs the whole executable in memory. Hash
+/// those exact bytes in one pass and close the cache file before returning.
+/// Windows can refuse to replace a destination while a reader holds it open.
+pub fn verified_bytes(asset: &Asset, path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    copy_verified(asset, path, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn copy_verified(asset: &Asset, path: &Path, output: &mut impl Write) -> Result<std::fs::File> {
     require_digest(asset)?;
+    anyhow::ensure!(
+        (1..=MAX_DOWNLOAD).contains(&asset.size),
+        "invalid published update size"
+    );
     let mut file = std::fs::File::open(path).context("open the cached update")?;
     let mut sink = Hashing {
-        inner: &mut std::io::sink(),
+        inner: output,
         sha: Sha256::new(),
         written: 0,
         limit: asset.size,
     };
     std::io::copy(&mut file, &mut sink)?;
     sink.verify(asset)?;
-    file.rewind()?;
     Ok(file)
 }
 
@@ -695,13 +713,16 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_or_oversized_download_never_replaces_an_open_copy() {
+    fn an_interrupted_or_oversized_download_preserves_the_verified_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join(HOST_EXE);
         let release = parsed_manifest(&public_manifest()).unwrap();
         let asset = release.asset(HOST_EXE).unwrap();
         std::fs::write(&dest, b"abc").unwrap();
-        let mut verified = verified_file(asset, &dest).unwrap();
+        let verified = verified_bytes(asset, &dest).unwrap();
+        // Unix can additionally keep the archive open across replacement.
+        #[cfg(unix)]
+        let mut archive = verified_file(asset, &dest).unwrap();
         for status in [None, Some(206), Some(500)] {
             let result = download_with(asset, &dest, |_, sink| {
                 sink.write_all(b"abc")?;
@@ -723,9 +744,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"xyz");
-        let mut bytes = Vec::new();
-        verified.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"abc");
+        assert_eq!(verified, b"abc");
+        assert!(verified_bytes(asset, &dest).is_err());
+        assert_eq!(verified_bytes(&replacement, &dest).unwrap(), b"xyz");
+        #[cfg(unix)]
+        {
+            let mut bytes = Vec::new();
+            archive.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"abc");
+        }
     }
 
     struct Reply {
