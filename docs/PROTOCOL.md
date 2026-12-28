@@ -448,6 +448,13 @@ kind 8. A v1 helper receives legacy VK forms for extended positions.
 Length-delimited unsupported requests receive an error reply and leave
 the connection usable for later input and releases.
 
+A separate local pipe connection uses `LATCHFR1` for secure desktop frames.
+Only a verified SYSTEM agent in the host's session can grant the host a
+shared frame mapping. The network stream keeps its existing codec and
+framing. If capture cannot start while the desktop is locked, the host
+reports HTTP 503 or, after upgrade, an `End` with `TRANSPORT_FAILED`. Both
+carry the same explanation so the viewer can show it while retrying.
+
 Input is reliable without retransmission timers: the viewer numbers every
 event and keeps it until the host acknowledges it. Each `Input` datagram
 carries every unacknowledged event, oldest first, as many as fit. The

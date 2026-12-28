@@ -150,9 +150,9 @@ callback, including while a clipboard paste is waiting.
 Use **Keys** in the stream toolbar to send the host-specific Alt+Tab,
 Command+Tab/Space, Win+L, Windows key or Ctrl+Alt+Delete actions. These actions use host key identities
 and bypass the modifier-mapping setting. The toolbar is available after
-Ctrl+Alt releases the mouse. Windows secure attention cannot be synthesized
-by SendInput or the elevated helper. It requires local trusted input or
-another OS-supported administration mechanism.
+Ctrl+Alt releases the mouse. On Windows, sending Ctrl+Alt+Delete requires
+the [optional SYSTEM helper](WINDOWS.md#windows-that-run-as-administrator)
+and a policy that allows services to send secure attention.
 
 The Windows hook has its own message loop and a 256-event bounded queue.
 Its callback performs fixed-size state updates and nonblocking queue sends.

@@ -14,6 +14,13 @@ GitHub release notes, so each version gets a heading of the form
 - Remove the default relay. The shared relay at `relay.latch.rune.foo` was
   shut down, so automatic relay recovery is now off until you name a relay you
   run, and older settings that still point to it are ignored.
+- Keep Windows streams running through administrator prompts and the lock
+  screen. To see and control these screens, enable **Control windows that
+  run as administrator** and rerun **Set up as administrator**. Without
+  the helper, Latch explains the interruption and retries the connection
+  without disabling the video encoder.
+- Restore the Windows display size after an administrator prompt or lock,
+  and don't leave it at 800×600 when Windows refuses the change.
 - Keep Windows mouse and keyboard input responsive when a foreground game
   denies cursor confinement, including through the elevated input helper.
 - Point to the line and column of invalid settings without copying private

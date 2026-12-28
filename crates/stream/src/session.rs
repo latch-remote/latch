@@ -2638,8 +2638,14 @@ fn offer(settings: &Settings) -> Vec<Codec> {
 }
 
 // Host error strings can contain command output, paths and connection
-// details. Only carry known codec names across the diagnostic boundary.
+// details. Only recognize the fixed desktop notice and known codec names.
 fn refusal(status: u16, body: &str) -> String {
+    if status == 503
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|value| value["error"] == control::end::DESKTOP_UNAVAILABLE)
+    {
+        return control::end::DESKTOP_UNAVAILABLE.into();
+    }
     if status == 406 {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
             if let Some(codecs) = value["error"]
@@ -2886,6 +2892,11 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let accept = match control::read_message(&mut tcp) {
         Ok(Message::Accept(a)) => a,
         Ok(Message::End(e)) => {
+            if e.code == control::end::TRANSPORT_FAILED
+                && e.message == control::end::DESKTOP_UNAVAILABLE
+            {
+                return fail("connecting", control::end::DESKTOP_UNAVAILABLE.into());
+            }
             return fail(
                 if e.code == control::end::TRANSPORT_FAILED {
                     "connecting"
@@ -2893,7 +2904,7 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
                     "starting"
                 },
                 host_end(e.code, false).into(),
-            )
+            );
         }
         Ok(_) => return fail("protocol", INVALID_CONTROL.into()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -3373,6 +3384,12 @@ fn control_loop_observed(
                 }
             }
             Ok(Message::End(e)) => {
+                // The desktop can lock after Accept but before the first frame.
+                if e.code == control::end::CAPTURE_FAILED
+                    && e.message == control::end::DESKTOP_UNAVAILABLE
+                {
+                    return Outcome::Ended(e.code as i32, control::end::DESKTOP_UNAVAILABLE.into());
+                }
                 let connected = inner.connected.load(Ordering::Acquire);
                 let message = host_end(e.code, connected).into();
                 return if connected || e.code == control::end::TRANSPORT_FAILED {
@@ -4963,19 +4980,24 @@ mod tests {
     }
 
     #[test]
-    fn host_transport_failure_before_publication_remains_retryable() {
+    fn only_transport_loss_and_a_locked_desktop_retry_before_the_first_frame() {
+        use control::end;
         let accept: Accept = serde_json::from_value(serde_json::json!({
             "session": 7, "token": "00000000000000000000000000000000",
             "codec": "h264-baseline", "width": 64, "height": 64, "fps": 30,
             "bitrate_kbps": 2000, "encoder": "test", "audio": null, "relay": true
         }))
         .unwrap();
-        for code in [
-            control::end::TRANSPORT_FAILED,
-            control::end::ENDED,
-            control::end::TAKEN_OVER,
-            control::end::HOST_STOPPING,
-            control::end::ENCODER_FAILED,
+        let locked = end::DESKTOP_UNAVAILABLE;
+        let private = format!("{locked} private-marker");
+        for (code, message, retry) in [
+            (end::TRANSPORT_FAILED, private.as_str(), true),
+            (end::ENDED, locked, false),
+            (end::TAKEN_OVER, locked, false),
+            (end::HOST_STOPPING, locked, false),
+            (end::ENCODER_FAILED, locked, false),
+            (end::CAPTURE_FAILED, private.as_str(), false),
+            (end::CAPTURE_FAILED, locked, true),
         ] {
             let (tx, _events) = mpsc::channel();
             let inner = Arc::new(Inner::new(
@@ -4990,23 +5012,29 @@ mod tests {
                 &mut host,
                 &Message::End(control::End {
                     code,
-                    message: "before the first frame".into(),
+                    message: message.into(),
                 }),
             )
             .unwrap();
             assert!(!inner.connected.load(Ordering::Acquire));
             let event = control_loop(&inner, &mut tcp, &accept).event();
             let _ = tcp.shutdown(Shutdown::Both);
-            assert!(!format!("{event:?}").contains("before the first frame"));
-            if code == control::end::TRANSPORT_FAILED {
-                assert!(
-                    matches!(event, Some(Event::Terminated { code: actual, .. }) if actual == code as i32)
-                );
-            } else {
-                assert!(
-                    matches!(event, Some(Event::Failed { ref stage, .. }) if stage == "starting")
-                );
-            }
+            let shown = match event {
+                Some(Event::Terminated {
+                    code: actual,
+                    message,
+                }) if retry => {
+                    assert_eq!(actual, code as i32);
+                    message
+                }
+                Some(Event::Failed { stage, message }) if !retry => {
+                    assert_eq!(stage, "starting");
+                    message
+                }
+                other => panic!("unexpected end for {code}: {other:?}"),
+            };
+            assert!(!shown.contains("private-marker"));
+            assert_eq!(shown == locked, retry && message == locked);
         }
     }
 
@@ -6070,6 +6098,14 @@ mod tests {
         let reason = refusal(403, r#"{"error":"private-marker /Users/example/debug"}"#);
         assert!(reason.contains("403") && reason.contains("Sharing"));
         assert!(!reason.contains("private-marker"));
+        let locked = control::end::DESKTOP_UNAVAILABLE;
+        let body = |message: &str| serde_json::json!({"error": message}).to_string();
+        assert_eq!(refusal(503, &body(locked)), locked);
+        assert_ne!(refusal(403, &body(locked)), locked);
+        assert_eq!(
+            refusal(503, &body(&format!("{locked} private-marker"))),
+            refusal(503, "not json")
+        );
     }
 
     #[test]

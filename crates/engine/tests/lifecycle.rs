@@ -3,7 +3,7 @@
 mod listeners;
 
 use latch_core::http;
-use latch_engine::server::{Options, Server};
+use latch_engine::server::{DesktopPreparation, Options, Server};
 use latch_proto::control::{self, Accept, Codec, End, Message, StreamRequest};
 use latch_stream::{Event, FrameSlot, Session, Settings};
 use std::io::Write;
@@ -123,6 +123,127 @@ fn preparation_stays_reserved_until_run_or_drop_and_takeover_waits_for_slow_undo
     next.join().unwrap();
     running.join().unwrap();
     assert!(!active.load(Ordering::Acquire));
+}
+
+/// A lock can be reported before or after the HTTP upgrade. A later
+/// connection to the same server must be able to start and undo its prep.
+#[test]
+fn a_locked_desktop_retries_then_streams_and_restores_after_unlock() {
+    use control::end::DESKTOP_UNAVAILABLE;
+    use latch_engine::video::DesktopUnavailable;
+
+    struct Desktop {
+        events: mpsc::Sender<&'static str>,
+        stopping: Option<Arc<AtomicBool>>,
+    }
+    impl DesktopPreparation for Desktop {
+        fn start(&mut self, stopping: Arc<AtomicBool>) {
+            assert!(self.stopping.replace(stopping).is_none());
+            self.events.send("started").unwrap();
+        }
+        fn undo(self: Box<Self>) {
+            if let Some(stop) = self.stopping {
+                assert!(stop.load(Ordering::Acquire));
+                self.events.send("restored").unwrap();
+            } else {
+                self.events.send("discarded").unwrap();
+            }
+        }
+    }
+
+    std::env::set_var("LATCH_TEST_PATTERN", "still");
+    let locked = Arc::new(AtomicBool::new(true));
+    let (events, recorded) = mpsc::channel();
+    let (server, listener) = listeners::host_with(|| {
+        let locked = locked.clone();
+        let events = events.clone();
+        Options {
+            prepare: Some(Box::new(move |_| {
+                if locked.load(Ordering::Acquire) {
+                    return Err(anyhow::Error::new(DesktopUnavailable).context("display denied"));
+                }
+                Ok(Some(Box::new(Desktop {
+                    events: events.clone(),
+                    stopping: None,
+                })))
+            })),
+            ..listeners::options()
+        }
+    });
+    let port = server.port();
+    for upgraded in [false, true] {
+        let (session, frames, rx) = viewer_session(port);
+        let (mut tcp, peer) = listener.accept().unwrap();
+        let req = http::read_request(&mut tcp)
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap();
+        if upgraded {
+            write!(
+                tcp,
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {}\r\n\r\n",
+                control::UPGRADE
+            )
+            .unwrap();
+        }
+        let Err(refusal) = server.prepare(req, peer) else {
+            panic!("captured a locked desktop")
+        };
+        assert_eq!(refusal.status, 503);
+        if upgraded {
+            control::write_message(&mut tcp, &Message::End(refusal.into_end())).unwrap();
+        } else {
+            http::write_response(
+                &mut tcp,
+                &http::Response::json(
+                    refusal.status,
+                    &serde_json::json!({"error": refusal.message}),
+                ),
+            )
+            .unwrap();
+        }
+        drop(tcp);
+        let event = next_boundary(&rx);
+        assert!(
+            matches!(event, Event::Failed { ref stage, ref message }
+            if stage == "connecting" && message == DESKTOP_UNAVAILABLE),
+            "{event:?}"
+        );
+        assert_eq!(frames.seq(), 0);
+        assert!(!server.busy());
+        session.stop();
+    }
+
+    locked.store(false, Ordering::Release);
+    let peer = "127.0.0.1:12345".parse().unwrap();
+    drop(server.prepare(request("abandoned"), peer).unwrap());
+    assert_eq!(recorded.try_recv().unwrap(), "discarded");
+
+    let (session, _, rx) = viewer_session(port);
+    let (mut tcp, peer) = listener.accept().unwrap();
+    let req = http::read_request(&mut tcp)
+        .unwrap()
+        .unwrap()
+        .json()
+        .unwrap();
+    write!(
+        tcp,
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {}\r\n\r\n",
+        control::UPGRADE
+    )
+    .unwrap();
+    let prepared = server.prepare(req, peer).unwrap();
+    assert!(recorded.try_recv().is_err(), "started before acceptance");
+    let host = server.clone();
+    let worker = std::thread::spawn(move || host.run(prepared, tcp));
+    assert_eq!(next_boundary(&rx), Event::Connected);
+    assert_eq!(recorded.try_recv().unwrap(), "started");
+    session.stop();
+    worker.join().unwrap();
+    assert_eq!(recorded.try_recv().unwrap(), "restored");
+    assert!(recorded.try_recv().is_err());
+    assert!(!server.busy());
 }
 
 #[test]
@@ -354,7 +475,7 @@ fn impaired_host(mode: &'static str) -> (u16, std::thread::JoinHandle<()>) {
     (port, worker)
 }
 
-fn impaired_session(port: u16) -> (Session, Arc<FrameSlot>, mpsc::Receiver<Event>) {
+fn viewer_session(port: u16) -> (Session, Arc<FrameSlot>, mpsc::Receiver<Event>) {
     static LOGGING: std::sync::Once = std::sync::Once::new();
     LOGGING.call_once(|| {
         let _ = tracing_subscriber::fmt()
@@ -415,7 +536,7 @@ fn next_boundary(rx: &mpsc::Receiver<Event>) -> Event {
 #[test]
 fn a_partial_frame_and_tcp_keepalives_cannot_disable_startup_timeout() {
     let (port, host) = impaired_host("partial");
-    let (session, frames, rx) = impaired_session(port);
+    let (session, frames, rx) = viewer_session(port);
     let start = Instant::now();
     assert!(
         matches!(next_boundary(&rx), Event::Failed { stage, message }
@@ -431,7 +552,7 @@ fn a_partial_frame_and_tcp_keepalives_cannot_disable_startup_timeout() {
 #[test]
 fn complete_frames_without_a_picture_report_decode_starvation() {
     let (port, host) = impaired_host("startup decode starvation");
-    let (session, frames, rx) = impaired_session(port);
+    let (session, frames, rx) = viewer_session(port);
     assert!(
         matches!(next_boundary(&rx), Event::Failed { stage, message }
         if stage == "decoding" && message.contains("complete video frames"))
@@ -446,7 +567,7 @@ fn complete_frames_without_a_picture_report_decode_starvation() {
 fn established_media_stalls_recover_despite_tcp_keepalives() {
     for mode in ["capture idle", "decode starvation"] {
         let (port, host) = impaired_host(mode);
-        let (session, frames, rx) = impaired_session(port);
+        let (session, frames, rx) = viewer_session(port);
         assert_eq!(next_boundary(&rx), Event::Connected);
         assert!(frames.seq() > 0, "connected requires a published picture");
         let start = Instant::now();
@@ -472,7 +593,7 @@ fn established_media_stalls_recover_despite_tcp_keepalives() {
 fn input_ack_blackholes_and_backlogs_close_the_session() {
     for mode in ["ack blackhole", "backlog"] {
         let (port, host) = impaired_host(mode);
-        let (session, _, rx) = impaired_session(port);
+        let (session, _, rx) = viewer_session(port);
         assert_eq!(next_boundary(&rx), Event::Connected);
         let input = session.input();
         let start = Instant::now();

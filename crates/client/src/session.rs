@@ -712,7 +712,10 @@ pub struct Target {
     pub node_id: String,
     pub name: String,
     pub ip: Ipv4Addr,
+    /// The control service answered during discovery.
     pub online: bool,
+    /// Tailscale lists it online, so it is not asleep.
+    pub tailscale_online: bool,
     pub mac: Option<wake::MacAddr>,
     pub lan_ip: Option<Ipv4Addr>,
     pub public_ip: Option<Ipv4Addr>,
@@ -725,7 +728,26 @@ pub struct Target {
     pub limits: HostLimits,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WakePlan {
+    Skip,
+    Once(wake::MacAddr),
+    UntilReachable,
+}
+
 impl Target {
+    fn wake_plan(&self, probe: impl FnOnce() -> bool) -> WakePlan {
+        if self.online || probe() {
+            WakePlan::Skip
+        } else if self.tailscale_online {
+            // Presence can be stale. Try once if possible, then wait for
+            // Latch without showing the PC as asleep.
+            self.mac.map_or(WakePlan::Skip, WakePlan::Once)
+        } else {
+            WakePlan::UntilReachable
+        }
+    }
+
     pub fn from_pc(pc: &Pc) -> Option<Self> {
         let k = pc.known.as_ref();
         let parse = |s: Option<&String>| s.and_then(|s| s.parse().ok());
@@ -734,6 +756,7 @@ impl Target {
             name: pc.name.clone(),
             ip: pc.ip?,
             online: pc.host.is_some(),
+            tailscale_online: pc.online,
             mac: k
                 .and_then(|k| k.mac.as_deref())
                 .and_then(wake::MacAddr::parse),
@@ -1045,36 +1068,46 @@ fn run(c: &Connect, generation: u64) -> Result<()> {
         c.ctx.request_repaint();
     };
 
-    // 1. Wake it if nothing answers.
-    if !t.online && !port_open(t.ip, CONTROL_PORT, Duration::from_millis(1200)) {
-        let mac = t.mac.ok_or_else(|| {
-            anyhow!("{} isn't answering, and Latch doesn't know how to wake it yet. Turn it on once while Latch runs there, so this machine can learn how.", t.name)
-        })?;
-        let start = Instant::now();
-        let mut last_wake = Instant::now() - Duration::from_secs(60);
-        loop {
-            if stale(&c.progress, generation) {
-                bail!("cancelled");
-            }
-            if last_wake.elapsed() >= Duration::from_secs(5) {
-                let n = wake::send(mac, t.lan_ip, t.public_ip);
-                tracing::info!("sent {n} wake packets for {mac}");
-                last_wake = Instant::now();
-            }
-            report(
-                Step::Waking,
-                format!("Waking {}… {}s", t.name, start.elapsed().as_secs()),
-            );
-            if port_open(t.ip, CONTROL_PORT, Duration::from_millis(1500)) {
-                break;
-            }
-            if start.elapsed() > Duration::from_secs(120) {
-                bail!(
-                    "{} didn't wake up. A wake packet reaches it only from its own network, or through a router that forwards UDP port 9 to it. Its Sharing tab in Latch shows whether Wake-on-LAN is ready.",
-                    t.name
+    let wake_plan = t.wake_plan(|| port_open(t.ip, CONTROL_PORT, Duration::from_millis(1200)));
+    if stale(&c.progress, generation) {
+        bail!("cancelled");
+    }
+    match wake_plan {
+        WakePlan::Skip => {}
+        WakePlan::Once(mac) => {
+            let n = wake::send(mac, t.lan_ip, t.public_ip);
+            tracing::info!(packets = n, "sent one wake round for an online peer");
+        }
+        WakePlan::UntilReachable => {
+            let mac = t.mac.ok_or_else(|| {
+                anyhow!("{} isn't answering, and Latch doesn't know how to wake it yet. Turn it on once while Latch runs there, so this machine can learn how.", t.name)
+            })?;
+            let start = Instant::now();
+            let mut last_wake = Instant::now() - Duration::from_secs(60);
+            loop {
+                if stale(&c.progress, generation) {
+                    bail!("cancelled");
+                }
+                if last_wake.elapsed() >= Duration::from_secs(5) {
+                    let n = wake::send(mac, t.lan_ip, t.public_ip);
+                    tracing::info!(packets = n, "sent wake packets");
+                    last_wake = Instant::now();
+                }
+                report(
+                    Step::Waking,
+                    format!("Waking {}… {}s", t.name, start.elapsed().as_secs()),
                 );
+                if port_open(t.ip, CONTROL_PORT, Duration::from_millis(1500)) {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(120) {
+                    bail!(
+                        "{} didn't wake up. A wake packet reaches it only from its own network, or through a router that forwards UDP port 9 to it. Its Sharing tab in Latch shows whether Wake-on-LAN is ready.",
+                        t.name
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(500));
             }
-            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
@@ -1850,6 +1883,31 @@ mod tests {
         assert!(pc.can_wake() && pc.can_stream());
         pc.ip = None;
         assert!(!pc.can_stream());
+    }
+
+    #[test]
+    fn a_tailscale_peer_that_does_not_answer_gets_at_most_one_wake_round() {
+        let mut pc = Pc {
+            ip: Some(Ipv4Addr::LOCALHOST),
+            online: true,
+            ..Default::default()
+        };
+        let target = |pc: &Pc| Target::from_pc(pc).unwrap();
+        assert_eq!(target(&pc).wake_plan(|| false), WakePlan::Skip);
+        pc.known = Some(KnownPc {
+            mac: Some("02:00:00:00:00:01".into()),
+            ..Default::default()
+        });
+        let t = target(&pc);
+        assert_eq!(t.wake_plan(|| false), WakePlan::Once(t.mac.unwrap()));
+        assert_eq!(t.wake_plan(|| true), WakePlan::Skip);
+        pc.online = false;
+        assert_eq!(target(&pc).wake_plan(|| false), WakePlan::UntilReachable);
+        pc.host = Some(Status::default());
+        assert_eq!(
+            target(&pc).wake_plan(|| panic!("already answered")),
+            WakePlan::Skip
+        );
     }
 
     #[test]
