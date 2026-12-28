@@ -31,6 +31,8 @@ GitHub release notes, so each version gets a heading of the form
   being recorded, without restarting the service first.
 - Stop the Linux viewer from closing itself when a stalled X server recovers
   while the keyboard is captured.
+- Keep Linux screen sharing and screen readers connected when a D-Bus message
+  includes an unfamiliar header field or flag.
 
 ## 6.1.1 (2026-11-16)
 

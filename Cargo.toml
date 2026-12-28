@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/egui-winit"]
+exclude = ["vendor/egui-winit", "vendor/zbus"]
 members = [
     "crates/core",
     "crates/proto",
@@ -18,10 +18,6 @@ version = "6.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Latch Contributors"]
-description = "Your machines, on any of your machines"
-repository = "https://github.com/latch-remote/latch"
-homepage = "https://github.com/latch-remote/latch"
-readme = "README.md"
 
 [workspace.dependencies]
 latch-core = { path = "crates/core", version = "6.1.1" }
@@ -89,3 +85,6 @@ opt-level = 1
 # egui-winit 0.31.1 with an OS-event callback, shared by all viewers.
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
+
+# RUSTSEC-2026-0724 backport for the portal and AccessKit. See vendor/zbus/PATCH.md.
+zbus = { path = "vendor/zbus" }
