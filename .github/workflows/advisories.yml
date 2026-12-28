@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       # A prebuilt, pinned cargo-audit: nothing to compile, and the same
       # tool every run.
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-audit@0.22.2
       # A vulnerability fails the job; unmaintained or yanked crates are
@@ -46,3 +46,24 @@ jobs:
           cargo audit
           --ignore RUSTSEC-2026-0194
           --ignore RUSTSEC-2026-0195
+      # cargo-audit skips path dependencies. Watch the upstream releases too,
+      # except for the header fix backported in vendor/zbus/PATCH.md. The
+      # normal lockfile scan above still rejects any unpatched registry copy.
+      - name: Check for new advisories on vendored zbus and block
+        run: |
+          vendored_version() {
+            python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "vendor/$1/Cargo.toml"
+          }
+          zbus=$(vendored_version zbus)
+          block=$(vendored_version block)
+          cargo audit --no-fetch --file - --ignore RUSTSEC-2026-0724 <<EOF
+          version = 4
+          [[package]]
+          name = "zbus"
+          version = "$zbus"
+          source = "registry+https://github.com/rust-lang/crates.io-index"
+          [[package]]
+          name = "block"
+          version = "$block"
+          source = "registry+https://github.com/rust-lang/crates.io-index"
+          EOF

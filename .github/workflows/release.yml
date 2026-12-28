@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-nextest@0.9.154
       # As in CI: the Wayland unit tests load libpipewire at run time, and its
@@ -305,7 +305,7 @@ jobs:
           path: publication
       # This App is installed only on the public distribution repository.
       # It never receives source-repository or organization administration access.
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}

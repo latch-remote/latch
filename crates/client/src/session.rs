@@ -4,7 +4,7 @@
 use crate::clipboard;
 use crate::config::{ClientConfig, Codec, KnownPc, StreamSettings};
 use crate::path::{self, Path};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use latch_core::api::{Ack, CodecCaps, NatReport, PowerAction, PowerRequest, Status};
 use latch_core::{http, tailscale, wake, CONTROL_PORT};
 use latch_proto::control::HostDisplay;
@@ -344,8 +344,8 @@ fn learn_into(learned: &mut ClientConfig, scan: &Discovery, now: u64) {
     }
     if let Some(listed) = &scan.listed {
         for id in retired(&learned.pcs, listed, scan.tailnet.as_deref(), now) {
-            if let Some(k) = learned.pcs.remove(&id) {
-                tracing::info!("forgot {} ({id}): it has left the tailnet", k.name);
+            if learned.pcs.remove(&id).is_some() {
+                tracing::info!("forgot a machine that left the tailnet");
             }
         }
     }
@@ -1004,22 +1004,12 @@ pub fn connect(c: Connect) {
         }
         match result {
             Ok(()) => {}
-            Err(e) if p.cancel => {
-                tracing::info!("cancelled: {e:#}");
+            Err(_) if p.cancel => {
+                tracing::info!(stage = p.step.name(), "connection cancelled");
                 p.set(Step::Ended { error: None }, "");
             }
             Err(e) => {
-                // The step it got to, and every cause: the banner alone
-                // leaves nothing to look at afterwards.
-                tracing::warn!(
-                    "couldn't connect to {} ({}): {e:#}",
-                    c.target.name,
-                    if p.detail.is_empty() {
-                        p.step.name()
-                    } else {
-                        p.detail.as_str()
-                    }
-                );
+                tracing::warn!(stage = p.step.name(), "connection failed");
                 p.set(
                     Step::Ended {
                         error: Some(format!("{e:#}")),
@@ -1041,7 +1031,7 @@ pub fn test_serve() -> Option<SocketAddr> {
     static ADDR: std::sync::OnceLock<Option<SocketAddr>> = std::sync::OnceLock::new();
     *ADDR.get_or_init(|| {
         let addr = std::env::var("LATCH_TEST_SERVE").ok()?.parse().ok()?;
-        tracing::warn!("test mode: streaming from the test host at {addr}");
+        tracing::warn!("test mode: streaming from the test host");
         Some(addr)
     })
 }
@@ -1086,10 +1076,7 @@ fn run(c: &Connect, generation: u64) -> Result<()> {
         WakePlan::Skip => {}
         WakePlan::Once(mac) => {
             let n = wake::send(mac, t.lan_ip, t.public_ip);
-            tracing::info!(
-                "{} is on Tailscale; sent {n} wake packets for {mac}",
-                t.name
-            );
+            tracing::info!(packets = n, "sent one wake round for an online peer");
         }
         WakePlan::UntilReachable => {
             let mac = t.mac.ok_or_else(|| {
@@ -1103,7 +1090,7 @@ fn run(c: &Connect, generation: u64) -> Result<()> {
                 }
                 if last_wake.elapsed() >= Duration::from_secs(5) {
                     let n = wake::send(mac, t.lan_ip, t.public_ip);
-                    tracing::info!("sent {n} wake packets for {mac}");
+                    tracing::info!(packets = n, "sent wake packets");
                     last_wake = Instant::now();
                 }
                 report(
@@ -1155,7 +1142,7 @@ fn run(c: &Connect, generation: u64) -> Result<()> {
         }
         report(Step::Waiting, format!("Updating Latch on {}…", t.name));
         crate::update::upgrade_for_stream(t.ip, &host.version)
-            .with_context(|| format!("Updating Latch on {}", t.name))?;
+            .map_err(|_| anyhow!("The host update failed. Open Latch on the host and check for updates before reconnecting."))?;
         let start = Instant::now();
         loop {
             if stale(&c.progress, generation) {
@@ -1200,19 +1187,13 @@ fn run(c: &Connect, generation: u64) -> Result<()> {
     settings.fps = fps;
     settings.bitrate_kbps = planned.bitrate_kbps;
     tracing::info!(
-        "path to {}: {} · {} · {w} × {h} · {fps} fps · up to {} Mbps{}",
-        t.name,
-        path.label(),
-        settings.quality.label(),
-        planned.bitrate_kbps / 1000,
-        if (w, h) != wanted {
-            format!(
-                " (asked for {} × {}; what {} takes)",
-                wanted.0, wanted.1, t.name
-            )
-        } else {
-            String::new()
-        }
+        path = ?path.udp_path(),
+        rtt_ms = ?path.rtt_ms,
+        quality = settings.quality.label(),
+        requested = ?wanted,
+        width = w, height = h, fps,
+        kbps = planned.bitrate_kbps,
+        "stream request"
     );
     report(Step::Launching, "Starting the stream…".into());
     if stale(&c.progress, generation) {

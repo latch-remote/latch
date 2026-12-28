@@ -199,6 +199,7 @@ pub struct ClientApp {
 
 impl Drop for ClientApp {
     fn drop(&mut self) {
+        self.disconnect();
         crate::keyboard::shutdown();
         self.commit();
         self.save_tx.take();
@@ -375,9 +376,9 @@ impl ClientApp {
     }
 
     pub(crate) fn native_pixels(ctx: &egui::Context) -> (u32, u32) {
-        let ppp = ctx
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or(ctx.pixels_per_point());
+        // egui-winit divides both monitor and window pixels by the full
+        // points scale, including UI zoom.
+        let ppp = ctx.pixels_per_point();
         let size = ctx
             .input(|i| i.viewport().monitor_size)
             .unwrap_or_else(|| ctx.screen_rect().size());
@@ -651,6 +652,7 @@ impl ClientApp {
         let mut p = self.progress.lock();
         p.cancel = true;
         if let Some(l) = live.as_ref() {
+            l.clipboard.stop();
             l.input.release_all();
             l.session.stop();
         }
@@ -728,11 +730,7 @@ impl ClientApp {
                     }
                     Event::Failed { stage, message } => {
                         let cancelled = prog.cancel || self.power_sent.load(Ordering::Relaxed);
-                        tracing::warn!(
-                            "{}: the stream failed at the {stage} step: {message}{}",
-                            live.pc,
-                            if cancelled { " after a stop" } else { "" }
-                        );
+                        tracing::warn!(%stage, cancelled, "stream failed");
                         self.stream_failed = !cancelled;
                         if !cancelled {
                             if stage == "connecting" {
@@ -745,7 +743,13 @@ impl ClientApp {
                             }
                         }
                         prog.step = Step::Ended {
-                            error: (!cancelled).then(|| stream_failure(&message)),
+                            error: (!cancelled).then(|| {
+                                if self.streamed || stage == "protocol" {
+                                    message
+                                } else {
+                                    stream_failure(&message)
+                                }
+                            }),
                         };
                     }
                     Event::Terminated { code, message } => {
@@ -772,13 +776,9 @@ impl ClientApp {
                             self.view.set_reconnect_reason(&message);
                         }
                         if code != 0 {
-                            tracing::warn!(
-                                "{}: the stream ended, code {code}: {message}{}",
-                                live.pc,
-                                if cancelled { " (after a stop)" } else { "" }
-                            );
+                            tracing::warn!(code, cancelled, "stream ended");
                         } else {
-                            tracing::info!("{}: the stream ended: {message}", live.pc);
+                            tracing::info!(code, cancelled, "stream ended");
                         }
                         self.stream_failed = error;
                         prog.step = Step::Ended {
@@ -825,10 +825,13 @@ impl ClientApp {
                     self.view.interrupted = Some(stream::Interruption::Failed);
                 }
             }
+            if finished || self.view.interrupted.is_some() {
+                // The retry overlay keeps Live for its last picture only.
+                live.clipboard.stop();
+                crate::keyboard::key_positions(false);
+            }
             if self.view.interrupted.is_some() {
-                let interruption = self.view.interrupted.take();
                 self.view.reset(ctx, Some(live));
-                self.view.interrupted = interruption;
             }
             // A stop we asked for ends without a Terminated event.
             let ended = matches!(prog.step, Step::Ended { .. });
@@ -836,15 +839,20 @@ impl ClientApp {
                 if self.view.interrupted.is_some() && !prog.cancel {
                     // Retain in-stream view to show interruption overlay until user acts
                 } else {
-                    if !ended {
-                        prog.step = Step::Ended { error: None };
+                    // Reconnect now may already have launched a replacement
+                    // while this finished session still owns the last frame.
+                    if live.generation == prog.generation {
+                        if !ended {
+                            prog.step = Step::Ended { error: None };
+                        }
+                        fullscreen = fullscreen_when_finished(
+                            self.reconnect.is_some(),
+                            &mut self.fullscreen_after,
+                        );
                     }
+                    self.view.cancel_reconnect();
                     self.view.reset(ctx, Some(live));
                     *guard = None;
-                    fullscreen = fullscreen_when_finished(
-                        self.reconnect.is_some(),
-                        &mut self.fullscreen_after,
-                    );
                 }
             } else if ended && self.view.interrupted.is_none() {
                 live.session.stop();
@@ -876,7 +884,9 @@ impl ClientApp {
         }
 
         let size = Self::native_pixels(ctx);
-        if size == self.display_at_connect
+        if self.progress.lock().cancel
+            || self.power_sent.load(Ordering::Relaxed)
+            || size == self.display_at_connect
             || self.reconnect.is_some()
             || self.view.interrupted.is_some()
         {
@@ -1165,6 +1175,10 @@ impl eframe::App for ClientApp {
                 let help = self.video_help.lock().clone().filter(|_| black);
                 let env = Env {
                     live: l,
+                    failure: match &self.progress.lock().step {
+                        Step::Ended { error } => error.clone(),
+                        _ => None,
+                    },
                     cfg: &self.cfg,
                     fullscreen: self.fullscreen,
                     path: pc_now.map(|p| p.path.clone()),
@@ -3415,6 +3429,15 @@ pub(crate) mod snapshots {
     }
 
     #[test]
+    fn closing_the_window_cancels_an_unpublished_connection() {
+        let h = build(Setup::new(Discovery::default()), TYPICAL, 1.0, false);
+        let progress = h.state().progress.clone();
+        progress.lock().step = Step::Waiting;
+        drop(h);
+        assert!(progress.lock().cancel);
+    }
+
+    #[test]
     fn reconnect_disarms_os_input_before_the_next_frame() {
         let mut h = build(Setup::new(Discovery::default()), TYPICAL, 1.0, false);
         let out = std::rc::Rc::new(crate::input::Recorder::default());
@@ -4267,6 +4290,38 @@ pub(crate) mod snapshots {
     }
 
     #[test]
+    fn native_display_pixels_are_independent_of_ui_zoom() {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+        let mut raw = egui::RawInput::default();
+        let viewport = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.native_pixels_per_point = Some(2.0);
+        viewport.monitor_size = Some(egui::vec2(1536.0, 864.0));
+        let _ = ctx.run(raw, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), 2.5);
+            assert_eq!(ClientApp::native_pixels(ctx), (3840, 2160));
+        });
+    }
+
+    #[test]
+    fn disconnect_wins_over_a_pending_display_switch() {
+        let mut h = build(Setup::new(pcs()), MIN, 1.0, false);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.fullscreen = true;
+        app.last_pc = Some(Pc::default());
+        app.display_at_connect = (1920, 1080);
+        app.display_change = Some((
+            ClientApp::native_pixels(&ctx),
+            Instant::now() - Duration::from_secs(2),
+        ));
+        app.disconnect();
+        app.follow_display(&ctx, ((1920, 1080, 60), None));
+        assert!(app.reconnect.is_none());
+        assert!(app.display_change.is_none());
+    }
+
+    #[test]
     fn window_resize_in_windowed_mode_with_unknown_monitor_does_not_arm_reconnect() {
         let mut h = build(Setup::new(pcs()), MIN, 1.0, false);
         // A saved fullscreen preference is not the native window's state.
@@ -4299,7 +4354,7 @@ pub(crate) mod snapshots {
                 "Another device is watching Gaming-PC.".into()
             ))
         );
-        assert!(h.state().live.lock().is_some());
+        assert!(h.state().live.lock().as_ref().unwrap().clipboard.stopped());
 
         h.run_steps(1);
         assert!(h.query_by_label("Another device took over").is_some());
@@ -4745,6 +4800,48 @@ mod live_snapshot {
     }
 
     #[test]
+    fn retiring_a_taken_over_stream_cannot_end_a_new_connection() {
+        let mut h = snapshots::build(
+            snapshots::Setup::new(Discovery::default()),
+            egui::vec2(800.0, 600.0),
+            1.0,
+            false,
+        );
+        let ctx = h.ctx.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let old = crate::stream::tests::live_to(
+            &ctx,
+            latch_stream::Server {
+                address: addr.ip(),
+                port: addr.port(),
+            },
+            (1280, 720, 60),
+        );
+        old.session.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !old.session.finished() {
+            assert!(Instant::now() < deadline, "session did not stop");
+            std::thread::yield_now();
+        }
+        // Reconnect now cleared the takeover overlay. The new worker is
+        // running, but hasn't published its own Live yet.
+        {
+            let mut progress = h.state().progress.lock();
+            progress.generation = old.generation + 1;
+            progress.step = Step::Launching;
+        }
+        *h.state().live.lock() = Some(old);
+        h.state_mut().fullscreen_after = Some(false);
+        h.state_mut().fullscreen = true;
+        h.state_mut().poll_live(&ctx);
+        assert!(h.state().live.lock().is_none());
+        assert_eq!(h.state().progress.lock().step, Step::Launching);
+        assert!(h.state().fullscreen);
+        assert_eq!(h.state().fullscreen_after, Some(false));
+    }
+
+    #[test]
     fn review_retry_flow_ignores_old_events_and_counts_worker_failures_once() {
         let mut h = snapshots::build(
             snapshots::Setup::new(Discovery::default()),
@@ -4914,6 +5011,50 @@ mod live_snapshot {
     }
 
     #[test]
+    fn failure_log_records_stage_without_peer_or_payload() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut h = snapshots::build(
+            snapshots::Setup::new(Discovery::default()),
+            egui::vec2(800.0, 600.0),
+            1.0,
+            false,
+        );
+        let ctx = h.ctx.clone();
+        let mut live = crate::stream::tests::dummy_live(&ctx);
+        live.pc = "private-peer".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.events = rx;
+        *h.state().live.lock() = Some(live);
+        tx.send(Event::Failed {
+            stage: "starting".into(),
+            message: "private-payload /Users/example".into(),
+        })
+        .unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || h.state_mut().poll_live(&ctx));
+        let recorded = String::from_utf8(log.0.lock().clone()).unwrap();
+        assert!(recorded.contains("starting"));
+        assert!(!recorded.contains("private-") && !recorded.contains("/Users/"));
+    }
+
+    #[test]
     fn reconnect_stops_when_the_stream_upgrade_is_refused() {
         let mut h = snapshots::build(
             snapshots::Setup::new(Discovery::default()),
@@ -4945,6 +5086,8 @@ mod live_snapshot {
             h.state().view.interrupted,
             Some(crate::stream::Interruption::Failed)
         );
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("403: refused").is_some());
     }
 
     #[test]

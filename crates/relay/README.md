@@ -26,7 +26,10 @@ Its ordinary HTTPS response is `200 OK` with a small text body.
 4. Each side calls `Transport::connect(config, attachment, keys)` which starts two
    cancellable workers, one TLS owner per lane. Calls return immediately.
    Await `Event::Ready` before submitting traffic. Ready requires authenticated
-   key confirmation on both lanes. A new attempt needs a new grant and new keys.
+   key confirmation on both lanes within one shared setup deadline. An early
+   payload from one lane counts against the receive queue and waits for Ready.
+   If setup fails, only Closed is delivered. A new attempt needs a new grant
+   and new keys.
 5. `try_send_datagram(&[u8])` accepts existing priority wire packets up to 1200
    bytes. `try_send_control(&[u8])` sends authenticated serialized control, up to
    16,359 bytes (16 KiB less the counter, AEAD tag and type byte).
@@ -224,7 +227,11 @@ these two architectures across platforms. The daemon supports Linux and macOS.
 
 The daemon exposes create and fixed rendezvous attach. Forwarding joins paired
 inbound sockets using the server-issued capabilities. Run
-`cargo run -p latch-relay -- --help` for explicit operator configuration. TLS certificate/key are PEM files.
+`cargo run -p latch-relay -- --help` for explicit operator configuration. Pass a PEM chain
+with the leaf first to `--cert` and exactly one matching, unencrypted PEM
+private key to `--key`. Prefix relative filenames starting with a dash with `./`.
+The CLI exits with 0 for help, 2 for invalid options, limits or TLS identity,
+and 1 for file access, startup or runtime failures.
 The quota file must be created explicitly using `--initialize-quota` on first
 startup, and then retained on persistent storage across restarts.
 
@@ -269,8 +276,10 @@ four sessions and byte quotas still bound total daemon load.
 Admission is an anonymous bounded pilot with separate random server-issued host
 and viewer capabilities. Each role carries independent single-use priority and
 video tickets, bound to that role and lane.
-Invalid or duplicate attach requests fail. Losing any attached lane closes the
-entire session. Grant metadata occupies fixed session slots. Certificates,
+Invalid or duplicate attach requests fail. An unsuccessful grant write releases
+its reserved slot. Losing a waiting or attached lane closes the entire session,
+including when the peer sends a TLS close notification but leaves TCP open.
+Grant metadata occupies fixed session slots. Certificates,
 configuration files, handshake work, record lengths and rate metadata are bounded.
 TLS session caches and resumption tickets are disabled on the daemon.
 
