@@ -36,6 +36,12 @@ GitHub release notes, so each version gets a heading of the form
   while the keyboard is captured.
 - Keep Linux screen sharing and screen readers connected when a D-Bus message
   includes an unfamiliar header field or flag.
+- Close failed stream connections and stop clipboard sync while reconnecting.
+  Show the reason when a stream cannot restart and keep private host error
+  details out of viewer connection logs.
+- Keep physical key mapping after focus or full-screen changes, match the
+  display at any UI zoom, and keep the pointer aligned across wide displays.
+  Disconnecting during a display change now cancels the restart.
 
 ## 6.1.1 (2026-11-16)
 

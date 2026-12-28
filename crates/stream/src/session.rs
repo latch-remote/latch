@@ -55,7 +55,7 @@ pub fn relay_config(settings: &control::RelaySettings) -> Option<latch_relay::Cl
             );
             config
         })
-        .map_err(|error| tracing::warn!(%error, "relay unavailable"))
+        .map_err(|error| tracing::warn!(kind = ?error.kind(), "relay unavailable"))
         .ok()
 }
 
@@ -1062,23 +1062,14 @@ impl RelayRoute {
                 state.ready = true;
                 None
             }
-            latch_relay::Event::Closed { kind, message } => {
-                tracing::warn!(role = ?self.role, ?kind, %message, "relay closed, falling back to UDP");
+            latch_relay::Event::Closed { kind, .. } => {
+                tracing::warn!(role = ?self.role, ?kind, "relay closed, falling back to UDP");
                 state.close_reason = RelayFailure::Closed;
                 if let Some(transport) = &state.transport {
                     state.failure = transport.failure().map(|error| error.failure);
                     if let Some(config) = &self.config {
                         crate::network::relay_failed(config.endpoint.host());
                     }
-                }
-                for message in crate::network::status(
-                    &latch_core::netenv::NetworkDiagnosis::default(),
-                    state.failure.as_ref(),
-                    None,
-                )
-                .messages
-                {
-                    tracing::warn!("{message}");
                 }
                 state.connection_info = None;
                 self.failed.store(true, Ordering::Release);
@@ -1301,7 +1292,7 @@ impl RelayRoute {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "relay preparation failed");
+                        tracing::warn!(kind = ?error.kind(), "relay preparation failed");
                         state.failure = Some(latch_relay::ConnectError::from_io(&error).failure);
                         if let Some(config) = &self.config {
                             crate::network::relay_failed(config.endpoint.host());
@@ -2618,13 +2609,52 @@ fn offer(settings: &Settings) -> Vec<Codec> {
         .collect()
 }
 
-/// The sentence in a refusal's `Ack` body, or the status.
+// Host error strings can contain command output, paths and connection
+// details. Only carry known codec names across the diagnostic boundary.
 fn refusal(status: u16, body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-        .filter(|e| !e.is_empty())
-        .unwrap_or_else(|| format!("the host answered HTTP {status}"))
+    if status == 406 {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+            if let Some(codecs) = value["error"]
+                .as_str()
+                .and_then(|e| e.strip_prefix("this host encodes "))
+            {
+                let names = codecs
+                    .strip_suffix(", which the viewer cannot decode")
+                    .unwrap_or(codecs);
+                if names.len() <= 48
+                    && names
+                        .split(", ")
+                        .all(|c| matches!(c, "HEVC" | "AV1" | "H.264 High" | "H.264 Baseline"))
+                {
+                    return format!("this host encodes {codecs}");
+                }
+            }
+        }
+    }
+    let hint = match status {
+        401 | 403 => "check Tailscale access and the host's Sharing settings",
+        406 => "choose Auto under video codec and try again",
+        426 => "update Latch on both machines",
+        429 | 503 => "wait for the previous stream to close and try again",
+        _ => return format!("the host answered HTTP {status}"),
+    };
+    format!("the host answered HTTP {status}. {hint}")
+}
+
+const INVALID_CONTROL: &str =
+    "The host sent an invalid stream control message. Update Latch on both machines and reconnect.";
+
+fn host_end(code: u32, connected: bool) -> &'static str {
+    use control::end;
+    match code {
+        end::TAKEN_OVER => "Another device is watching this host.",
+        end::HOST_STOPPING => "Sharing stopped on the host. Start sharing there before reconnecting.",
+        end::CAPTURE_FAILED if !connected => "Screen capture failed before media arrived. Check the selected display and screen recording permission on the host.",
+        end::CAPTURE_FAILED => "Screen capture stopped. Check the selected display on the host.",
+        end::ENCODER_FAILED => "The host couldn't encode video. Try H.264 or a lower resolution.",
+        end::VIEWER_SILENT | end::TRANSPORT_FAILED => "The connection was interrupted. Check that both machines are online in Tailscale.",
+        _ => "The host ended the stream.",
+    }
 }
 
 /// The stream, asked for again without a codec whose decoder failed here,
@@ -2645,7 +2675,7 @@ fn run(inner: &Arc<Inner>, server: &Server, settings: &Settings) {
             Codec::H264High => "H.264 High",
             other => other.name(),
         };
-        tracing::warn!("{codec} decoding failed ({why}); asking the host again without it");
+        tracing::warn!(codec, ?kind, "decoder failed, retrying without this codec");
         inner.emit(Event::Notice(format!(
             "This computer could not decode {codec} ({why}), so the stream starts again without it."
         )));
@@ -2745,6 +2775,16 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     inner.trace_stage("codecs ready");
     let body = serde_json::to_vec(&request).unwrap_or_default();
     let host = SocketAddr::new(server.address, server.port);
+    // Both clones belong to this attempt. A failed handshake can leave the
+    // Session alive indefinitely behind the viewer's reconnect overlay.
+    struct ControlHandles<'a>(&'a Inner);
+    impl Drop for ControlHandles<'_> {
+        fn drop(&mut self) {
+            self.0.control_writer.lock().take();
+            self.0.tcp.lock().take();
+        }
+    }
+    let handles = ControlHandles(inner);
     let mut tcp = match latch_core::http::upgrade_cancellable(
         host,
         control::PATH,
@@ -2783,8 +2823,16 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(START_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
-    *inner.tcp.lock() = tcp.try_clone().ok();
-    *inner.control_writer.lock() = tcp.try_clone().ok();
+    let writer = match tcp.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => {
+            return fail(
+                "connecting",
+                "could not open the stream control writer".into(),
+            )
+        }
+    };
+    *inner.control_writer.lock() = Some(writer);
     if inner.stopping() {
         let _ = tcp.shutdown(Shutdown::Both);
         return;
@@ -2798,17 +2846,16 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
                 } else {
                     "starting"
                 },
-                e.message,
+                host_end(e.code, false).into(),
             )
         }
-        Ok(other) => return fail("starting", format!("the host said {other:?} first")),
+        Ok(_) => return fail("protocol", INVALID_CONTROL.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return fail("protocol", INVALID_CONTROL.into())
+        }
         Err(e) => {
             return fail(
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    "starting"
-                } else {
-                    "connecting"
-                },
+                "connecting",
                 format!("the host did not start the stream: {e}"),
             )
         }
@@ -2977,7 +3024,7 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     tracing::debug!(
         stream = ?inner.epoch,
         elapsed_ms = inner.epoch.elapsed().as_millis(),
-        ?outcome,
+        stopped = matches!(outcome, Outcome::Stopped),
         "stream control ended"
     );
     inner.mic.lock().take();
@@ -2988,8 +3035,7 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let _ = tcp.shutdown(Shutdown::Both);
     // After the host's FIN macOS refuses that shutdown: only closing every
     // handle sends ours, which lets the host finish without waiting.
-    *inner.control_writer.lock() = None;
-    inner.tcp.lock().take();
+    drop(handles);
     drop(tcp);
     inner.trace_stage("joining receiver");
     if let Ok(r) = receiver {
@@ -3167,20 +3213,27 @@ fn control_loop_observed(
     mut before_legacy_stats: impl FnMut(),
 ) -> Outcome {
     let (messages, inbox) = mpsc::sync_channel(128);
-    if let Ok(mut reader) = tcp.try_clone() {
-        let _ = reader.set_read_timeout(None);
-        let _ = std::thread::Builder::new()
+    let reader = tcp.try_clone().and_then(|mut reader| {
+        reader.set_read_timeout(None)?;
+        std::thread::Builder::new()
             .name("stream-control".into())
             .spawn(move || loop {
-                match control::read_message(&mut reader) {
-                    Ok(m) => {
-                        if messages.send(m).is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => return,
+                // Preserve the order of a valid End followed by EOF. Never
+                // carry parser diagnostics containing the peer's payload.
+                let message = control::read_message(&mut reader).map_err(|e| e.kind());
+                let done = message.is_err();
+                if messages.send(message).is_err() || done {
+                    return;
                 }
-            });
+            })
+    });
+    // Stop can shut down the socket during reader setup. Let the normal
+    // stop path below finish silently, including during codec fallback.
+    if reader.is_err() && !inner.stopping() {
+        return Outcome::Failed(
+            "connecting".into(),
+            "could not start the stream control reader".into(),
+        );
     }
     let accepted = clock();
     inner.trace_stage("control watchdogs armed");
@@ -3221,9 +3274,18 @@ fn control_loop_observed(
                     .and_then(|(revision, message)| {
                         (revision == inner.relay.lock().revision()).then_some(message)
                     })
-                    .map(Ok)
+                    .map(|message| Ok(Ok(message)))
                     .unwrap_or_else(|| inbox.recv_timeout(Duration::from_millis(5)))
             }
+        };
+        let incoming = match incoming {
+            Ok(Err(_)) if inner.stopping() => return Outcome::Stopped,
+            Ok(Err(std::io::ErrorKind::InvalidData)) => {
+                return Outcome::Failed("protocol".into(), INVALID_CONTROL.into());
+            }
+            Ok(Err(_)) => Err(mpsc::RecvTimeoutError::Disconnected),
+            Ok(Ok(message)) => Ok(message),
+            Err(e) => Err(e),
         };
         match incoming {
             Ok(Message::Path(message))
@@ -3254,14 +3316,9 @@ fn control_loop_observed(
                 }
             }
             Ok(Message::End(e)) => {
-                let message = if e.message.is_empty() {
-                    "The host ended the stream.".to_string()
-                } else {
-                    e.message
-                };
-                return if inner.connected.load(Ordering::Acquire)
-                    || e.code == control::end::TRANSPORT_FAILED
-                {
+                let connected = inner.connected.load(Ordering::Acquire);
+                let message = host_end(e.code, connected).into();
+                return if connected || e.code == control::end::TRANSPORT_FAILED {
                     Outcome::Ended(e.code as i32, message)
                 } else {
                     Outcome::Failed("starting".into(), message)
@@ -3569,8 +3626,7 @@ fn control_loop_observed(
             return Outcome::Failed(
                 "connecting".into(),
                 format!(
-                    "the host started the stream ({}), but no picture arrived: UDP port {} may be blocked between the two machines",
-                    accept.encoder,
+                    "the host started the stream, but no picture arrived: UDP port {} may be blocked between the two machines",
                     latch_core::CONTROL_PORT
                 ),
             );
@@ -4839,6 +4895,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_control_data_stops_retry_without_echoing_the_reply() {
+        let accept: Accept = serde_json::from_value(serde_json::json!({
+            "session": 7, "token": "00000000000000000000000000000000",
+            "codec": "h264-baseline", "width": 64, "height": 64, "fps": 30,
+            "bitrate_kbps": 2000, "encoder": "test", "audio": null
+        }))
+        .unwrap();
+        let (tx, _events) = mpsc::channel();
+        let inner = Arc::new(Inner::new(
+            tx,
+            Arc::new(FrameSlot::default()),
+            Box::new(|| {}),
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut host, _) = listener.accept().unwrap();
+        let invalid = b"\x02{\"code\":\"private-marker\"}";
+        host.write_all(&(invalid.len() as u32).to_le_bytes())
+            .unwrap();
+        host.write_all(invalid).unwrap();
+        let event = control_loop(&inner, &mut tcp, &accept).event();
+        assert!(matches!(event, Some(Event::Failed {stage, message})
+            if stage == "protocol" && message.contains("Update Latch") && !message.contains("private-marker")));
+    }
+
+    #[test]
     fn host_transport_failure_before_publication_remains_retryable() {
         let accept: Accept = serde_json::from_value(serde_json::json!({
             "session": 7, "token": "00000000000000000000000000000000",
@@ -4873,6 +4955,7 @@ mod tests {
             assert!(!inner.connected.load(Ordering::Acquire));
             let event = control_loop(&inner, &mut tcp, &accept).event();
             let _ = tcp.shutdown(Shutdown::Both);
+            assert!(!format!("{event:?}").contains("before the first frame"));
             if code == control::end::TRANSPORT_FAILED {
                 assert!(
                     matches!(event, Some(Event::Terminated { code: actual, .. }) if actual == code as i32)
@@ -5884,6 +5967,13 @@ mod tests {
     }
 
     #[test]
+    fn refusal_does_not_echo_private_host_details() {
+        let reason = refusal(403, r#"{"error":"private-marker /Users/example/debug"}"#);
+        assert!(reason.contains("403") && reason.contains("Sharing"));
+        assert!(!reason.contains("private-marker"));
+    }
+
+    #[test]
     fn refusals_read_the_hosts_sentence() {
         assert_eq!(
             refusal(406, r#"{"ok":false,"error":"this host encodes HEVC"}"#),
@@ -6008,6 +6098,9 @@ mod tests {
                     }),
                 )
                 .unwrap();
+                // The viewer may retain the failed session for the retry overlay.
+                // The host must see EOF even before Stop or Drop.
+                assert_eq!(tcp.read(&mut [0]).unwrap(), 0);
             });
             let (tx, events) = mpsc::channel();
             let session = Session::start_with_relay(
