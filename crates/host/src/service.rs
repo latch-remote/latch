@@ -180,7 +180,15 @@ impl Service {
         if self.power_pending.swap(true, Ordering::AcqRel) {
             return None;
         }
-        Some(self.admission.lock())
+        let admission = self.admission.lock();
+        // Once the swap starts, exiting mid-rename could leave no installed
+        // executable. The replacement can accept Stop during probation.
+        #[cfg(windows)]
+        if self.update_running.load(Ordering::Acquire) {
+            self.power_pending.store(false, Ordering::Release);
+            return None;
+        }
+        Some(admission)
     }
 
     fn streaming_status(&self) -> Streamer {
@@ -229,19 +237,29 @@ impl Service {
         }
     }
 
-    pub fn run_arc(self, replacing: bool) -> Result<()> {
-        Arc::new(self).run(replacing)
+    /// An update replacement holds the handover guard while waiting for
+    /// the service it replaces to give up the port.
+    pub fn run_background(replacing: bool, scheduled: bool) -> Result<()> {
+        #[cfg(windows)]
+        let handover = replacing
+            .then(crate::windows_startup::hold_child_handover)
+            .transpose()?;
+        Arc::new(Self::new()).run_at(
+            replacing,
+            scheduled,
+            CONTROL_PORT,
+            #[cfg(windows)]
+            handover,
+        )
     }
 
-    /// Bind, then serve forever. Fails only when the port is taken, which
-    /// means another copy is already running. `replacing` is the service an
-    /// update just started: the old one is still answering its last request,
-    /// so wait for the port rather than give up.
-    pub fn run(self: Arc<Self>, replacing: bool) -> Result<()> {
-        self.run_at(replacing, CONTROL_PORT)
-    }
-
-    fn run_at(self: Arc<Self>, replacing: bool, port: u16) -> Result<()> {
+    fn run_at(
+        self: Arc<Self>,
+        replacing: bool,
+        scheduled: bool,
+        port: u16,
+        #[cfg(windows)] handover: Option<std::os::windows::io::OwnedHandle>,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             self.record_linux_update_issue(update::linux::reconcile().map(|_| ()));
@@ -283,6 +301,9 @@ impl Service {
         } else {
             match TcpListener::bind(addr) {
                 Ok(l) => l,
+                // Only an occupied port is benign. Surface other failures
+                // (e.g. a permission error) to Task Scheduler.
+                Err(e) if scheduled && e.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
                 Err(e) if service_alive() => {
                     // launchd, systemd or the window started this copy while
                     // another already serves. Exit 0: a supervisor that
@@ -296,6 +317,12 @@ impl Service {
                 Err(e) => return Err(e).context(format!("bind TCP {port}")),
             }
         };
+        #[cfg(windows)]
+        drop(handover);
+        #[cfg(any(windows, test))]
+        if scheduled && crate::watchdog::should_exit(handover_active, || false)? {
+            return Ok(());
+        }
         if let Err(e) = crate::prep::migrate() {
             self.log(format!("migrating legacy configuration: {e:#}"));
         }
@@ -315,6 +342,14 @@ impl Service {
                 mic: mic_opener(),
             },
         )?);
+        // A failed start must not undo Stop. Only an explicit start that
+        // acquired both listeners can resume this sign-in.
+        #[cfg(any(windows, test))]
+        if !scheduled && !replacing {
+            if let Err(e) = crate::watchdog::clear_stop() {
+                tracing::warn!("{e:#}");
+            }
+        }
         self.log(format!(
             "Latch Host {} listening on TCP and UDP {port}",
             env!("CARGO_PKG_VERSION")
@@ -326,7 +361,11 @@ impl Service {
             if replacing {
                 self.log("updated: the previous version has been replaced");
             }
-            self.ensure_autostart(&exe);
+            // A watchdog invocation already has its task. Only ordinary
+            // starts should write login entries, with their own exe path.
+            if !scheduled {
+                self.ensure_autostart(exe);
+            }
         }
         // Before the first request: under userspace Tailscale every tailnet
         // peer arrives from loopback, so that has to be known first.
@@ -370,17 +409,35 @@ impl Service {
 
     /// A PC nobody can reach in person has to come back by itself after a
     /// restart, so the logon entry is kept unless the owner turned it off.
-    fn ensure_autostart(&self, exe: &std::path::Path) {
+    fn ensure_autostart(&self, exe: std::path::PathBuf) {
         if !self.cfg.lock().start_with_windows {
+            // Turned off while removing the logon task failed: try again, so
+            // it doesn't keep starting a host the owner turned off.
+            #[cfg(windows)]
+            {
+                let log = self.log.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::setup::remove_logon_task() {
+                        push_log(&log, format!("could not remove the logon task: {e:#}"));
+                    }
+                });
+            }
             return;
         }
         // Rewrite even when a Run value already exists: install-host.ps1
         // may have moved the exe after the first setup, and the old path
         // would start nothing at logon. Written only: this is the service,
         // so it must not stop itself or start a second copy.
-        if let Err(e) = crate::setup::register_autostart(exe) {
-            self.log(format!("could not register start at logon: {e:#}"));
-        }
+        let log = self.log.clone();
+        let register = move || {
+            if let Err(e) = crate::setup::register_autostart(&exe) {
+                push_log(&log, format!("could not register start at logon: {e:#}"));
+            }
+        };
+        #[cfg(windows)]
+        std::thread::spawn(register);
+        #[cfg(not(windows))]
+        register();
     }
 
     fn refresh_loop(self: Arc<Self>) {
@@ -928,6 +985,13 @@ impl Service {
                 if !self.stop_stream() {
                     return Response::json(409, &Ack::err("stream cleanup is still running"));
                 }
+                // The stream has ended already: quit even if the marker can't
+                // be written. The logon task then brings the host back within
+                // five minutes instead of it staying up after a Stop.
+                #[cfg(any(windows, test))]
+                if let Err(e) = crate::watchdog::record_stop() {
+                    self.log(format!("could not record the stop for this sign-in: {e:#}"));
+                }
                 self.log("control panel asked the service to stop");
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(300));
@@ -973,6 +1037,9 @@ impl Service {
             );
         }
         let _admission = self.admission.lock();
+        if self.power_pending.load(Ordering::Acquire) {
+            return Response::json(409, &Ack::err("the host is stopping"));
+        }
         if self.update_running.swap(true, Ordering::AcqRel) {
             return Response::json(409, &Ack::err("an update is already being installed"));
         }
@@ -1008,22 +1075,22 @@ impl Service {
                 let log = self.log.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(500));
-                    match update::apply(&exe) {
-                        Ok(h) => {
-                            if let Err(e) = update::start_probation(&exe, &h, &version.to_string())
-                            {
-                                tracing::warn!("{e:#}");
-                            }
-                            if let Some(server) = server {
-                                server.stop(end::HOST_STOPPING, "This host is updating.");
-                            }
-                            tracing::info!("handing over to {version}");
-                            std::process::exit(0);
+                    let hand_over = || -> Result<()> {
+                        #[cfg(windows)]
+                        let _guard = crate::windows_startup::hold_handover()?;
+                        let h = update::apply(&exe)?;
+                        if let Err(e) = update::start_probation(&exe, &h, &version.to_string()) {
+                            tracing::warn!("{e:#}");
                         }
-                        Err(e) => {
-                            push_log(&log, format!("update to {version} failed: {e:#}"));
-                            running.store(false, Ordering::Release);
+                        if let Some(server) = server {
+                            server.stop(end::HOST_STOPPING, "This host is updating.");
                         }
+                        tracing::info!("handing over to {version}");
+                        std::process::exit(0);
+                    };
+                    if let Err(e) = hand_over() {
+                        push_log(&log, format!("update to {version} failed: {e:#}"));
+                        running.store(false, Ordering::Release);
                     }
                 });
                 Response::json(200, &Ack::ok())
@@ -1466,6 +1533,22 @@ pub fn service_alive() -> bool {
     )
     .map(|r| r.status == 200)
     .unwrap_or(false)
+}
+
+#[cfg(windows)]
+use crate::windows_startup::handover_active;
+
+#[cfg(all(test, not(windows)))]
+fn handover_active() -> Result<bool> {
+    Ok(false)
+}
+
+/// Run before initializing logs or constructing a service.
+pub fn scheduled_should_exit() -> Result<bool> {
+    #[cfg(windows)]
+    return crate::watchdog::should_exit(handover_active, service_alive);
+    #[cfg(not(windows))]
+    anyhow::bail!("--scheduled requires Windows")
 }
 
 /// Whether opening the window starts the background service. A PC must
@@ -2254,6 +2337,19 @@ mod tests {
         assert!(!sent_by_latch(&req));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn stop_and_update_cannot_both_take_admission() {
+        let svc = Service::new();
+        svc.update_running.store(true, Ordering::Release);
+        assert!(!svc.stop_stream());
+        assert!(!svc.power_pending.load(Ordering::Acquire));
+        svc.update_running.store(false, Ordering::Release);
+        assert!(svc.stop_stream());
+        assert_eq!(svc.update(LOOPBACK, &Request::default()).status, 409);
+        assert!(!svc.update_running.load(Ordering::Acquire));
+    }
+
     #[test]
     fn updates_are_serialized_and_a_rejected_upload_releases_the_slot() {
         let svc = Service::new();
@@ -2447,7 +2543,7 @@ mod tests {
             return;
         };
         Arc::new(Service::new())
-            .run_at(false, port.parse().unwrap())
+            .run_at(false, false, port.parse().unwrap())
             .unwrap();
     }
 
@@ -2939,3 +3035,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod watchdog_tests;

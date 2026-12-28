@@ -106,6 +106,21 @@ built-in streaming engine that captures and streams the desktop.
 3. The Sharing tab says **Shared** with a green dot. Leave the window
    closed; the service keeps running.
 
+### Recovering after a restart
+
+With **Start Latch when you log in** on, the host keeps its Run entry and
+registers `LatchHostLogon-<SID>` for the signed-in user. The task runs
+unelevated at sign-in and every five minutes, including on battery. If
+Windows skips the Run entry or the host crashes, the next scheduled check
+can start it. You still need to sign in after a reboot. An elevated copy
+skips task registration, so accounts that always run elevated rely on the
+Run entry.
+
+**Stop service** keeps the host off for the rest of that sign-in. Opening
+Latch again starts it explicitly. Turning off **Start Latch when you log
+in** removes both startup entries. During a host update, scheduled checks
+leave the port free for the replacement and any rollback.
+
 ### Over SSH
 
 An SSH (or WinRM) session runs in session 0, which has no desktop: a
@@ -115,8 +130,9 @@ when run from an administrator's SSH session:
 - `install-host.ps1` starts the background service in the signed-in
   user's session through a one-off scheduled task (`LatchHostStart`, no
   trigger; its registration is removed after the startup attempt without
-  stopping the running host). If nobody is signed in it says so, and the Run
-  key starts the service at the next sign-in.
+  stopping the running host). The installer checks that the installed
+  executable owns the listener. If it cannot confirm startup, it reports
+  that and leaves the Run entry for the next sign-in.
 - `latch-host.exe --setup-elevated`, run from the installed copy, does
   what the button does without a prompt (the session is already
   elevated): it stages itself in `%ProgramFiles%\Latch\Setup` and runs
@@ -202,10 +218,11 @@ clipboard text. Older viewers use the same endpoint.
 ## Uninstalling
 
 **Uninstall** on Latch's entry in Settings > Apps (written by
-`install-host.ps1`), or `latch-host.exe --uninstall`, stops Latch and
-removes, for the signed-in user, the Run values, the `LatchHostStart` task,
-the shortcuts and the Apps entry; then, through one administrator prompt
-(none in an elevated session), the firewall rules, the start task, the
+`install-host.ps1`), or `latch-host.exe --uninstall`, removes the signed-in
+user's Run values and the `LatchHostStart` and `LatchHostLogon-<SID>` tasks.
+It checks that the entries are gone before stopping Latch and removing
+the shortcuts and Apps entry. With one administrator prompt (none in an
+elevated session), it removes the firewall rules, the start task, the
 `LatchInput` task and `%ProgramFiles%\Latch\Input`, every
 Latch 4 or BroLink registration setup retires, and `%ProgramFiles%\Latch\Setup`,
 and it puts back Fast Startup and the AC sleep and hibernate timeouts
