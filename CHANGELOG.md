@@ -54,6 +54,11 @@ GitHub release notes, so each version gets a heading of the form
   counts as one that dropped.
 - Accept Linux updates again after a full disk kept an interrupted update from
   being recorded, without restarting the service first.
+- Discard pending updates when the release changes or automatic updates
+  are turned off. Keep interrupted downloads out of the cache and preserve
+  the previous Mac app until the replacement launches.
+- Wait for a stream to end before restarting an older background service.
+  Report when the service refuses to stop or an update cannot be confirmed.
 - Stop the Linux viewer from closing itself when a stalled X server recovers
   while the keyboard is captured.
 - Keep Linux screen sharing and screen readers connected when a D-Bus message

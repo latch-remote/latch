@@ -321,7 +321,8 @@ const SYSTEMD_FIXTURE_SOURCE: &str = r#"
                     .open(std::env::var_os("LATCH_HEALTH_LOG").unwrap()).unwrap();
                 writeln!(log, "{}", env!("FIXTURE_VERSION")).unwrap();
                 let version = if env!("FIXTURE_MODE") == "wrong" { "0.0.0" } else { env!("FIXTURE_VERSION") };
-                let body = format!("{{\"version\":\"{version}\"}}");
+                let app = env!("FIXTURE_APP");
+                let body = format!("{{\"app\":\"{app}\",\"version\":\"{version}\"}}");
                 let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         }
@@ -346,6 +347,7 @@ fn systemd_fixture_session() {
             .arg(&source)
             .arg("-o")
             .arg(path)
+            .env("FIXTURE_APP", latch_core::APP_ID)
             .env("FIXTURE_VERSION", version)
             .env("FIXTURE_MODE", mode)
             .status()
@@ -378,6 +380,12 @@ fn systemd_fixture_session() {
         main_pid()
             .is_ok_and(|pid| linux::owns_listener(pid, &exe, latch_core::CONTROL_PORT).is_ok())
     });
+    // Exercise the same identity check as probation before replacing anything.
+    assert_eq!(
+        super::super::answering_version().as_deref(),
+        Some("1.0.0"),
+        "the original fixture must identify itself as Latch"
+    );
     let path = linux::state_path().unwrap();
     for (version, mode, scenario) in [
         ("999.0.0", "healthy", "healthy"),

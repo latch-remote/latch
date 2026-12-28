@@ -244,6 +244,27 @@ pub fn write_bytes(
     content_type: &str,
     body: &[u8],
 ) -> Result<()> {
+    write_body(stream, status, content_type, body)
+}
+
+/// Send a file on a one-request connection. A stalled reader must not keep
+/// a cancelled transfer alive, or extend the overall deadline on every write.
+pub fn send_file(
+    stream: &mut TcpStream,
+    body: &[u8],
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+    let mut io = CancellableIo {
+        stream,
+        deadline,
+        cancelled,
+    };
+    write_body(&mut io, 200, "application/octet-stream", body)
+}
+
+fn write_body(stream: &mut impl Write, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
     validate_header("Content-Type", content_type)?;
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -403,15 +424,15 @@ pub fn upgrade(
     upgrade_cancellable(addr, path, protocol, body, timeout, |_| Ok(()), || false)
 }
 
-/// Handshake I/O checks cancellation between bounded socket waits. In
+/// Handshakes and file transfers check cancellation between bounded socket waits. In
 /// particular, do not rely on shutdown of a clone to wake a blocking recv.
-struct UpgradeIo<'a, C> {
+struct CancellableIo<'a, C> {
     stream: &'a mut TcpStream,
     deadline: Instant,
     cancelled: C,
 }
 
-impl<C: Fn() -> bool> UpgradeIo<'_, C> {
+impl<C: Fn() -> bool> CancellableIo<'_, C> {
     fn retry<T>(
         &mut self,
         mut operation: impl FnMut(&mut TcpStream) -> std::io::Result<T>,
@@ -433,12 +454,12 @@ impl<C: Fn() -> bool> UpgradeIo<'_, C> {
         }
     }
 }
-impl<C: Fn() -> bool> Read for UpgradeIo<'_, C> {
+impl<C: Fn() -> bool> Read for CancellableIo<'_, C> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.retry(|stream| stream.read(buf))
     }
 }
-impl<C: Fn() -> bool> Write for UpgradeIo<'_, C> {
+impl<C: Fn() -> bool> Write for CancellableIo<'_, C> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.retry(|stream| stream.write(buf))
     }
@@ -517,7 +538,7 @@ pub fn upgrade_cancellable(
     stream.set_read_timeout(Some(poll)).map_err(io_err)?;
     stream.set_write_timeout(Some(poll)).map_err(io_err)?;
     let _ = stream.set_nodelay(true);
-    let mut io = UpgradeIo {
+    let mut io = CancellableIo {
         stream: &mut stream,
         deadline,
         cancelled: &cancelled,
@@ -935,6 +956,37 @@ pub fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[test]
+    fn a_file_transfer_can_stop_between_the_header_and_body() {
+        use std::cell::Cell;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut writer, _) = listener.accept().unwrap();
+        let checked = Cell::new(false);
+        let result = send_file(
+            &mut writer,
+            b"partial",
+            Instant::now() + Duration::from_secs(5),
+            || checked.replace(true),
+        );
+        assert!(result.is_err());
+        drop(writer);
+        let mut received = String::new();
+        reader.read_to_string(&mut received).unwrap();
+        assert!(received.contains("Content-Length: 7"));
+        assert!(received.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn an_expired_file_transfer_sends_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut writer, _) = listener.accept().unwrap();
+        assert!(send_file(&mut writer, b"abc", Instant::now(), || false).is_err());
+        drop(writer);
+        assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+    }
 
     #[test]
     fn upgrade_waits_across_poll_intervals_and_restores_protocol_timeouts() {

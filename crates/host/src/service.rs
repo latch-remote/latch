@@ -324,7 +324,10 @@ impl Service {
             return Ok(());
         }
         if let Err(e) = crate::prep::migrate() {
-            self.log(format!("migrating legacy configuration: {e:#}"));
+            self.log(format!(
+                "could not migrate the legacy configuration ({})",
+                service_problem(&e)
+            ));
         }
         *self.cfg.lock() = HostConfig::load();
         let owner = Arc::downgrade(&self);
@@ -569,9 +572,9 @@ impl Service {
         if self.update_running.load(Ordering::Acquire) {
             return;
         }
-        let Some(stamp) = started_from().filter(|s| s.replaced()) else {
+        if !started_from().is_some_and(|s| s.replaced()) {
             return;
-        };
+        }
         if self.reinstall_tried.load(Ordering::Acquire) || self.someone_watching() {
             return;
         }
@@ -585,10 +588,7 @@ impl Service {
         }
         // Once: a new copy that cannot start is not retried every minute.
         self.reinstall_tried.store(true, Ordering::Release);
-        self.log(format!(
-            "Latch was reinstalled at {}; restart it locally to use the new copy (no service supervisor is running)",
-            stamp.path().display()
-        ));
+        self.log("Latch was reinstalled. Restart it locally to use the new copy (no service supervisor is running).");
     }
 
     /// `tailscale netcheck` on its own thread, once at a time.
@@ -1368,7 +1368,12 @@ fn next_config(
             (cfg, fixed)
         }
         Err(e) => {
-            let why = format!("{e:#}");
+            // The settings reader strips TOML source text and preserves
+            // line and column. Keep only the category for filesystem errors.
+            let why = e
+                .downcast_ref::<std::io::Error>()
+                .map(|e| e.kind().to_string())
+                .unwrap_or_else(|| e.to_string());
             let line = (problem.as_deref() != Some(why.as_str())).then(|| {
                 format!("host.toml could not be read ({why}); keeping the settings from before")
             });
@@ -1522,6 +1527,19 @@ fn wants_wake_listener() -> bool {
     cfg!(windows)
 }
 
+/// Keep the OS error category, without paths or text supplied by another process.
+pub fn service_problem(error: &anyhow::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+        Some(ErrorKind::AddrInUse) => "the control port is already in use",
+        Some(ErrorKind::PermissionDenied) => "permission denied",
+        Some(ErrorKind::NotFound) => "a required file is missing",
+        Some(ErrorKind::StorageFull) => "the disk is full",
+        Some(ErrorKind::TimedOut) => "the operation timed out",
+        _ => "check the installation and settings",
+    }
+}
+
 /// True when a service answers on loopback.
 pub fn service_alive() -> bool {
     http::request(
@@ -1531,8 +1549,21 @@ pub fn service_alive() -> bool {
         None,
         Duration::from_millis(600),
     )
-    .map(|r| r.status == 200)
-    .unwrap_or(false)
+    .is_ok_and(|r| service_status(&r).is_ok())
+}
+
+/// A web server on the same port can also answer HTTP 200. Never expose
+/// its response body in the UI or treat it as a service to restart.
+pub(crate) fn service_status(r: &Response) -> Result<Status, &'static str> {
+    const INVALID: &str = "The control port did not return a valid Latch status.";
+    if r.status != 200 {
+        return Err(INVALID);
+    }
+    let status = r.parse::<Status>().map_err(|_| INVALID)?;
+    if !latch_core::legacy::is_node_app(&status.app) {
+        return Err(INVALID);
+    }
+    Ok(status)
 }
 
 #[cfg(windows)]
@@ -1584,28 +1615,53 @@ pub fn ensure_service_running() -> bool {
             tracing::info!("asked {by} to start the background service");
             return true;
         }
-        Some(Err(e)) => {
-            tracing::warn!("could not start the background service through its login item ({e:#}); starting it directly");
+        Some(Err(_)) => {
+            tracing::warn!("the login item could not start the service, trying a direct start");
+            if service_alive() {
+                return false;
+            }
         }
         None => {}
     }
     spawn_service()
 }
 
-/// After an update: stop the service that answers (launchd's, or a copy an
-/// older window started) and start it again from the file now on disk.
-/// The supervisor would not restart it by itself, since /v1/quit exits 0.
-pub fn restart_service() {
-    // The service takes /v1/quit only with this user's token.
-    let _ = crate::local_control::request("POST", "/v1/quit", Duration::from_secs(2));
-    // Until it has let go of the port: a copy started while it still holds
-    // it would exit at once, and launchd would leave it at that.
+/// A slow status reply does not mean the old service released its port.
+/// Only a refused loopback connection confirms that the listener is gone.
+pub(crate) fn listener_gone() -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, CONTROL_PORT));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+fn check_quit(reply: &Response) -> Result<(), &'static str> {
+    match reply.status {
+        200 if reply
+            .parse::<Ack>()
+            .is_ok_and(|ack| ack.ok && ack.error.is_none()) =>
+        {
+            Ok(())
+        }
+        403 => Err("The service refused to stop. Check that it runs under this account."),
+        409 => Err("The service is busy ending a stream. Try stopping it again shortly."),
+        _ => Err("The service did not confirm the stop request. Check the service log."),
+    }
+}
+
+pub(crate) fn stop_service() -> Result<(), &'static str> {
+    match crate::local_control::request("POST", "/v1/quit", Duration::from_secs(2)) {
+        Ok(reply) => check_quit(&reply)?,
+        Err(_) if listener_gone() => return Ok(()),
+        Err(_) => return Err("Could not reach the service to stop it. Check the service log."),
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while service_alive() && Instant::now() < deadline {
+    while !listener_gone() {
+        if Instant::now() >= deadline {
+            return Err("The service still holds the control port. Try again shortly.");
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
-    std::thread::sleep(Duration::from_millis(300));
-    ensure_service_running();
+    Ok(())
 }
 
 /// How soon after it started a copy that stops counts as one that could not
@@ -1657,7 +1713,9 @@ fn spawn_service() -> bool {
             true
         }
         Err(e) => {
-            tracing::error!("could not start the background service: {e}");
+            let why = format!("Could not start the background service ({}).", e.kind());
+            tracing::error!("{why}");
+            *QUICK_EXIT_NOTE.lock() = Some(why);
             false
         }
     }
@@ -1975,6 +2033,29 @@ mod tests {
     }
 
     #[test]
+    fn require_a_latch_status_and_a_positive_quit_ack_without_echoing_the_body() {
+        for app in [latch_core::APP_ID, latch_core::legacy::APP_ID] {
+            let status = Status {
+                app: app.into(),
+                ..Default::default()
+            };
+            assert_eq!(service_status(&Response::json(200, &status)), Ok(status));
+        }
+        let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+            .context("private path");
+        assert_eq!(service_problem(&err), "the control port is already in use");
+        let unknown = Response::json(200, &Status::default());
+        assert!(service_status(&unknown).is_err());
+        for code in [200, 403, 409, 500] {
+            let reply = Response::json(code, &Ack::err("private details"));
+            assert!(!service_status(&reply).unwrap_err().contains("private"));
+            assert!(!check_quit(&reply).unwrap_err().contains("private"));
+        }
+        assert!(check_quit(&Response::json(200, &"invalid")).is_err());
+        assert!(check_quit(&Response::json(200, &Ack::ok())).is_ok());
+    }
+
+    #[test]
     fn only_a_mac_that_is_not_shared_opens_without_the_service() {
         let shared = HostConfig::default();
         let viewer = HostConfig {
@@ -2277,15 +2358,19 @@ mod tests {
             ..Default::default()
         };
         let mut problem = None;
-        let (cfg, line) = next_config(
-            good.clone(),
-            Err(anyhow::anyhow!("expected `=`")),
-            &mut problem,
-        );
+        let invalid = || {
+            latch_core::config::parse_lenient::<HostConfig>(
+                "# settings\npower_allowed = [private-value",
+            )
+            .unwrap_err()
+        };
+        let (cfg, line) = next_config(good.clone(), Err(invalid()), &mut problem);
         assert_eq!(cfg, good, "power stays off");
-        assert!(line.unwrap().contains("expected `=`"));
+        let line = line.unwrap();
+        assert!(line.contains("line 2, column"));
+        assert!(!line.contains("private-value"));
         // The same problem every 5 s is said once.
-        let (cfg, line) = next_config(cfg, Err(anyhow::anyhow!("expected `=`")), &mut problem);
+        let (cfg, line) = next_config(cfg, Err(invalid()), &mut problem);
         assert_eq!(cfg, good);
         assert_eq!(line, None);
         // Fixed: the file's settings, and one line to say so.

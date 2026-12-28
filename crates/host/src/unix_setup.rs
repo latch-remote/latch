@@ -284,10 +284,7 @@ pub fn register_autostart(exe: &Path) -> Result<()> {
             // A build run from a scratch folder, a disk image or App
             // Translocation must not take the login item over: at the next
             // login it would start that copy, or nothing once it is gone.
-            tracing::info!(
-                "not pointing the login item at {}: not an installed Latch.app",
-                exe.display()
-            );
+            tracing::info!("leaving the login item alone for an uninstalled copy of Latch");
             return Ok(());
         }
         write_launch_agent(exe)?;
@@ -414,7 +411,12 @@ pub fn start_supervised() -> Option<Result<&'static str>> {
             } else {
                 kickstart_args(&uid)
             };
-            anyhow::ensure!(launchctl(&args)?, "launchctl {} failed", args[0]);
+            start_agent(
+                plan,
+                || launchctl(&args),
+                launch_agent_loaded,
+                || launchctl(&kickstart_args(&uid)),
+            )?;
             Ok("launchd")
         })()),
         #[cfg(target_os = "linux")]
@@ -429,6 +431,22 @@ pub fn start_supervised() -> Option<Result<&'static str>> {
         })()),
         _ => None,
     }
+}
+
+// A second window may bootstrap between our lookup and launchctl.
+// In that case kickstart the loaded job without killing it or spawning a rival.
+#[cfg(any(target_os = "macos", test))]
+fn start_agent(
+    plan: StartPlan,
+    launch: impl FnOnce() -> Result<bool>,
+    loaded: impl FnOnce() -> bool,
+    kickstart: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    anyhow::ensure!(
+        launch()? || (plan == StartPlan::Bootstrap && loaded() && kickstart()?),
+        "launchd could not start Latch. Check Login Items in System Settings."
+    );
+    Ok(())
 }
 
 /// Whether launchd or systemd started this process, and so restarts it
@@ -722,15 +740,11 @@ pub fn adopt_legacy_bundle(background: bool) -> Result<()> {
     };
     let new = old.with_file_name("Latch.app");
     if new.exists() {
-        tracing::warn!(
-            "{} is here as well as {}; leaving both",
-            new.display(),
-            old.display()
-        );
+        tracing::warn!("both app versions are present, leaving both in place");
         return Ok(());
     }
     fs::rename(&old, &new).with_context(|| format!("rename {}", old.display()))?;
-    tracing::info!("moved {} to {}", old.display(), new.display());
+    tracing::info!("renamed the legacy app to Latch.app");
     let exe = new.join("Contents/MacOS/Latch");
     let had_agent = prior_latch_launch_agent_path().is_ok_and(|p| p.exists())
         || legacy_launch_agent_path().is_ok_and(|p| p.exists())
@@ -817,7 +831,8 @@ fn write_launch_agent(exe: &Path) -> Result<bool> {
     if fs::read_to_string(&path).is_ok_and(|have| have == plist) {
         return Ok(false);
     }
-    fs::write(&path, plist)?;
+    use std::io::Write;
+    crate::publish_file(&path, |file| file.write_all(plist.as_bytes()))?;
     Ok(true)
 }
 
@@ -852,7 +867,10 @@ fn macos_launch_agent(enable: bool, exe: &Path) -> Result<()> {
     // skipped such a job without a word, and the service then ran with
     // nothing to restart it, and not at all after the next login.
     let uid = uid()?;
-    let _ = launchctl(&enable_args(&uid));
+    anyhow::ensure!(
+        launchctl(&enable_args(&uid))? || !launch_agent_disabled(),
+        "macOS has disabled Latch. Allow it in System Settings > General > Login Items."
+    );
     if launch_agent_loaded() {
         return Ok(());
     }
@@ -1057,6 +1075,14 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_bootstrap_uses_the_job_that_won_the_race() {
+        start_agent(StartPlan::Bootstrap, || Ok(false), || true, || Ok(true)).unwrap();
+        assert!(start_agent(StartPlan::Bootstrap, || Ok(false), || false, || panic!()).is_err());
+        assert!(start_agent(StartPlan::Kickstart, || Ok(false), || panic!(), || panic!()).is_err());
+        start_agent(StartPlan::Bootstrap, || Ok(true), || panic!(), || panic!()).unwrap();
     }
 
     #[test]

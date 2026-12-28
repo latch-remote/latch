@@ -102,7 +102,7 @@ fn stage_with(
         .or_else(|| req.header(legacy::UPDATE_VERSION_HEADER))
         .ok_or_else(|| Rejected::Bad(format!("missing {UPDATE_VERSION_HEADER}")))?;
     let version = Version::parse(version.trim())
-        .map_err(|_| Rejected::Bad(format!("{version:?} is not a version")))?;
+        .map_err(|_| Rejected::Bad("invalid update version".into()))?;
     let current = update::current();
     if version <= current {
         return Err(Rejected::NotNewer(format!(
@@ -127,13 +127,17 @@ fn stage_with(
             "the upload does not match the SHA-256 it came with".into(),
         ));
     }
-    let release = lookup(&version)
-        .map_err(|e| Rejected::Bad(format!("could not authenticate the update: {e:#}")))?;
-    update::verify_host(&release, &version, &req.body)
-        .map_err(|e| Rejected::Bad(format!("could not authenticate the update: {e:#}")))?;
-    let path = staged(exe);
-    std::fs::write(&path, &req.body)
-        .map_err(|e| Rejected::Bad(format!("could not write {}: {e}", path.display())))?;
+    let release = lookup(&version).map_err(|_| {
+        Rejected::Bad(
+            "could not verify the release manifest. Check the host's connection to GitHub.".into(),
+        )
+    })?;
+    update::verify_host(&release, &version, &req.body).map_err(|_| {
+        Rejected::Bad("the uploaded host does not match the published release".into())
+    })?;
+    use std::io::Write;
+    crate::publish_file(&staged(exe), |file| file.write_all(&req.body))
+        .map_err(|e| Rejected::Bad(format!("could not stage the host update ({})", e.kind())))?;
     Ok(version)
 }
 
@@ -218,7 +222,7 @@ fn start_guarded_service(exe: &Path, args: &[&str]) -> Result<std::process::Chil
 
 fn apply_within(exe: &Path, grace: Duration) -> Result<Handover> {
     let new = staged(exe);
-    anyhow::ensure!(new.exists(), "nothing is staged at {}", new.display());
+    anyhow::ensure!(new.is_file(), "no host update is staged");
     let old = {
         let p = retired(exe);
         let _ = std::fs::remove_file(&p);
@@ -243,8 +247,7 @@ fn apply_within(exe: &Path, grace: Duration) -> Result<Handover> {
     match hand_over(exe, grace) {
         Ok(pid) => Ok(Handover { pid, retired: old }),
         Err(why) => {
-            rename_retry(exe, &new).context("move the failed replacement aside")?;
-            rename_retry(&old, exe).context("restore the previous executable")?;
+            restore_previous(exe, &old)?;
             Err(why.context("the previous executable is back in place"))
         }
     }
@@ -376,7 +379,7 @@ fn answering_version() -> Option<String> {
         Duration::from_secs(2),
     )
     .ok()?;
-    Some(st.version)
+    latch_core::legacy::is_node_app(&st.app).then_some(st.version)
 }
 
 fn port_held() -> bool {
@@ -410,9 +413,17 @@ fn kill(pid: u32) {
 /// an upload waits (`.new`), so the logs can still be matched to it.
 fn restore_previous(exe: &Path, retired: &Path) -> Result<()> {
     let failed = staged(exe);
-    let _ = std::fs::remove_file(&failed);
+    anyhow::ensure!(retired.is_file(), "the previous version is missing");
+    if !exe.try_exists()? {
+        return rename_retry(retired, exe).context("restore the missing executable");
+    }
     rename_retry(exe, &failed).context("move the failed version aside")?;
-    rename_retry(retired, exe).context("put the previous version back")
+    if let Err(e) = rename_retry(retired, exe) {
+        rename_retry(&failed, exe)
+            .context("restore the installed executable after rollback failed")?;
+        return Err(e).context("put the previous version back");
+    }
+    Ok(())
 }
 
 /// Remove what the last update retired. The service calls this once it
@@ -568,8 +579,10 @@ mod tests {
         let body = fake_exe();
         let v = format!("{}.0.0", update::current().major + 1);
         let request = req(Some(&v), Some(&update::sha256_hex(&body)), body);
-        let result = stage_with(&request, &exe, |_| anyhow::bail!("offline"));
-        assert!(result.unwrap_err().message().contains("offline"));
+        let result = stage_with(&request, &exe, |_| anyhow::bail!("private path"));
+        let error = result.unwrap_err();
+        assert!(error.message().contains("release manifest"));
+        assert!(!error.message().contains("private"));
         assert!(!staged(&exe).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -725,6 +738,19 @@ mod tests {
         assert_eq!(v.to_string(), newer);
         assert_eq!(std::fs::read(staged(&exe)).unwrap(), body);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_preserves_the_installed_file_when_the_backup_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("latch-host.exe");
+        std::fs::write(&exe, b"installed").unwrap();
+        assert!(restore_previous(&exe, &retired(&exe)).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"installed");
+        assert!(!staged(&exe).exists());
+        std::fs::rename(&exe, retired(&exe)).unwrap();
+        restore_previous(&exe, &retired(&exe)).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"installed");
     }
 
     #[test]
