@@ -836,7 +836,7 @@ impl Encoder {
                 };
                 buffer.Unlock()?;
                 let (mut bytes, keyframe) = result?;
-                crate::bitstream::low_delay(self.codec, &mut bytes)?;
+                crate::bitstream::low_delay(self.codec, &mut bytes);
                 return Ok(Some((bytes, keyframe)));
             }
         }

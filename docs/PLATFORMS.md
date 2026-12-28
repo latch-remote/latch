@@ -143,17 +143,15 @@ intermittent first-picture withholding with this Linux fixture. Short Windows
 repetitions have not reproduced that condition. For explicit zero-reorder
 sequences, the first picture after creation or output-type reconfiguration
 uses the existing one-second worker deadline with a 20 ms reply margin.
-A 50 ms steady-state miss keeps polling enabled and begins probes without
-further waits. Two consecutive inputs returning only the previous picture
-confirm retained delay and switch polling off, with one warning per decoder
-instance. A picture completing before another input or alongside the current
-picture restores ordinary polling. All original identities survive, and the
-decoder worker raises no decode error from this fallback. During a cold wait
-the session's queue can grow too old. The session then clears it, warns that
-the decoder fell behind and asks the host for a keyframe. Permanent
-one-picture delay therefore costs up to approximately 980 ms without a
-picture and one keyframe round trip per configuration, or one 50 ms wait if
-it begins mid-stream. The same rule applies on hardware.
+A queued second input in a live session can release a retained first
+picture. If startup is slow, the two inputs share the original deadline.
+A 50 ms steady-state miss starts probes without further waits. Two
+consecutive inputs returning only the previous picture confirm retained
+delay and turn polling off for that decoder, even across output-type changes.
+A picture completing before another input or alongside the current picture
+ends an unresolved probe. The worker warns if probing persists for eight
+inputs. A slow decoder can still exceed the session queue age limit and
+trigger a keyframe request. The same rule applies on hardware.
 Polling stress tests exercised only the software decoder. Two short
 24-picture H.264 DXVA replays returned every picture immediately, with zero
 late deliveries and polling still enabled. Hardware retained-delay switch-off

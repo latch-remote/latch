@@ -2714,13 +2714,29 @@ fn run(inner: &Arc<Inner>, server: &Server, settings: &Settings) {
     }
 }
 
-fn session_decoder(inner: &Inner, accept: &control::Accept) -> anyhow::Result<Box<dyn Decoder>> {
+fn session_decoder(
+    inner: &Arc<Inner>,
+    accept: &control::Accept,
+) -> anyhow::Result<Box<dyn Decoder>> {
     #[cfg(test)]
     if let Some(probe) = &inner.pair_probe {
         return video::pair_decoder(probe.native, accept.width, accept.height);
     }
+    let decoder =
+        video::new_decoder_for_color(accept.codec, accept.width, accept.height, accept.color)?;
+    #[cfg(windows)]
+    let decoder = {
+        let mut decoder = decoder;
+        let session = Arc::downgrade(inner);
+        decoder.set_input_pending(Arc::new(move || {
+            session
+                .upgrade()
+                .is_some_and(|inner| inner.queue.try_lock().is_some_and(|q| !q.frames.is_empty()))
+        }));
+        decoder
+    };
     let _ = inner;
-    video::new_decoder_for_color(accept.codec, accept.width, accept.height, accept.color)
+    Ok(decoder)
 }
 
 /// One request for the stream, and the stream until it ends.

@@ -52,34 +52,38 @@ impl OutputBudget {
 
 pub(super) struct PictureWait {
     cold: bool,
-    picture_seen: bool,
+    pub(super) input_pending: Option<super::InputPending>,
+    // A single extra submission can release a retained first picture. If
+    // startup is merely slow, keep the rest of the original budget for it.
+    startup_deadline: Option<Instant>,
     pub(super) pending: Option<i64>,
     delayed_inputs: u8,
     pub(super) disabled_reason: Option<&'static str>,
-    warned: bool,
+    misses: u8,
+    warned_probing: bool,
 }
 impl Default for PictureWait {
     fn default() -> Self {
         Self {
             cold: true,
-            picture_seen: false,
+            input_pending: None,
+            startup_deadline: None,
             pending: None,
             delayed_inputs: 0,
             disabled_reason: None,
-            warned: false,
+            misses: 0,
+            warned_probing: false,
         }
     }
 }
 impl PictureWait {
     fn reconfigure(&mut self) -> bool {
-        // The initial output type may become available only on another input.
-        // Keep that startup within its original cold wait until a picture exists.
-        if !self.picture_seen && self.pending.is_some() {
+        // A type change is not a new decoder. Keep unresolved identities,
+        // evidence of a retained delay and any decision to stop polling.
+        if self.pending.is_some() || self.disabled_reason.is_some() {
             return false;
         }
-        let warned = self.warned;
-        *self = Self::default();
-        self.warned = warned;
+        self.cold = true;
         true
     }
     fn before_input(&mut self, time: i64) {
@@ -88,6 +92,8 @@ impl PictureWait {
             self.pending = None;
             self.delayed_inputs = 0;
             self.cold = false;
+            self.misses = 0;
+            self.startup_deadline = None;
         }
     }
 }
@@ -109,7 +115,8 @@ impl Clock for SystemClock {
 }
 
 /// Keep every original output identity, including partial batches on error.
-/// After a missed picture, probe subsequent inputs without adding another wait.
+/// A queued input may share the first picture's wait. After a missed
+/// picture, probe subsequent inputs without adding another wait.
 pub(super) fn drain_output<T>(
     pictures: &mut Vec<(i64, T)>,
     budget: &mut OutputBudget,
@@ -119,25 +126,34 @@ pub(super) fn drain_output<T>(
     mut next: impl FnMut(Instant) -> Result<Output<T>>,
     clock: &impl Clock,
 ) -> Result<()> {
-    let mut previous = wait.pending;
+    let previous = wait.pending;
+    // Only a post-input drain consumes this allowance. Even after expiry,
+    // collect everything immediately available from the new submission.
+    let startup = expected
+        .and_then(|_| wait.startup_deadline.take())
+        .filter(|&deadline| deadline > clock.now());
     let first_output = pictures.len();
     let contains_current = |pictures: &[(i64, T)]| {
         expected.is_some_and(|time| pictures.iter().any(|picture| picture.0 == time))
     };
     let mut waiting = expected.is_some()
         && wait.disabled_reason.is_none()
-        && wait.pending.is_none()
+        && (wait.pending.is_none() || startup.is_some())
         && !contains_current(pictures);
     // Cold output types, allocators and MFT threads share the existing access
     // unit deadline. The caller has already reserved time for the worker reply.
-    let mut wait_deadline = if wait.cold {
+    let mut wait_deadline = if let Some(deadline) = startup {
+        budget.deadline.min(deadline)
+    } else if wait.cold {
         budget.deadline
     } else {
         budget.deadline.min(clock.now() + PICTURE_WAIT)
     };
     loop {
         let now = clock.now();
-        if waiting && now >= wait_deadline {
+        if (waiting && now >= wait_deadline)
+            || (now >= budget.deadline && contains_current(pictures))
+        {
             break;
         }
         budget.check(now)?;
@@ -153,8 +169,7 @@ pub(super) fn drain_output<T>(
                     "decoder produced too many outputs without needing input"
                 );
                 pictures.push((time, picture));
-                wait.picture_seen = true;
-                if expected == Some(time) {
+                if expected == Some(time) || (startup.is_some() && previous == Some(time)) {
                     waiting = false;
                 }
                 if expected.is_none() {
@@ -164,7 +179,6 @@ pub(super) fn drain_output<T>(
             Output::StreamChange => {
                 budget.stream_changes += 1;
                 if wait.reconfigure() {
-                    previous = None;
                     waiting = expected.is_some() && !contains_current(pictures);
                     wait_deadline = budget.deadline;
                 }
@@ -172,6 +186,10 @@ pub(super) fn drain_output<T>(
             Output::Events => budget.events += 1,
             Output::NeedInput => {
                 if !waiting {
+                    break;
+                }
+                if wait.cold && wait.input_pending.as_ref().is_some_and(|queued| queued()) {
+                    wait.startup_deadline = Some(wait_deadline);
                     break;
                 }
                 budget.waits += 1;
@@ -185,6 +203,7 @@ pub(super) fn drain_output<T>(
     if let Some(time) = expected {
         wait.cold = false;
         if contains_current(pictures) {
+            wait.misses = 0;
             wait.pending = None;
             wait.delayed_inputs = 0;
         } else {
@@ -201,10 +220,15 @@ pub(super) fn drain_output<T>(
             wait.pending = Some(time);
             if wait.delayed_inputs >= 2 && wait.disabled_reason.is_none() {
                 wait.disabled_reason = Some(RETAINED_DELAY);
-                if !wait.warned {
-                    wait.warned = true;
-                    on_disabled(RETAINED_DELAY);
-                }
+                on_disabled(RETAINED_DELAY);
+            }
+            wait.misses = wait.misses.saturating_add(1);
+            if wait.misses >= 8 && wait.disabled_reason.is_none() && !wait.warned_probing {
+                wait.warned_probing = true;
+                tracing::warn!(
+                    sample_time = time,
+                    "MF still probing after eight inputs without their current picture"
+                );
             }
         }
     }
@@ -547,6 +571,125 @@ mod tests {
         }
         assert!(wait.disabled_reason.is_none());
         assert_eq!(warnings.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_input_releases_retained_startup_even_across_type_changes() -> Result<()> {
+        let clock = FakeClock::default();
+        let mut wait = PictureWait {
+            input_pending: Some(std::sync::Arc::new(|| true)),
+            ..Default::default()
+        };
+        let warnings = Cell::new(0);
+        let start = clock.now();
+        assert!(submit(&mut wait, &clock, 0, &warnings, |_| Ok(Output::NeedInput))?.is_empty());
+        for time in 1..=4 {
+            let mut events = [
+                Output::StreamChange,
+                Output::Picture(time - 1, time - 1),
+                Output::NeedInput,
+            ]
+            .into_iter();
+            let pictures = submit(&mut wait, &clock, time, &warnings, |_| {
+                Ok(events.next().unwrap_or(Output::NeedInput))
+            })?;
+            assert_eq!(pictures, [(time - 1, time - 1)]);
+            assert_eq!(wait.disabled_reason.is_some(), time >= 2);
+            assert_eq!(wait.pending, Some(time));
+            assert_eq!(clock.now(), start);
+        }
+        assert_eq!(warnings.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_input_shares_the_original_deadline_for_a_slow_first_picture() -> Result<()> {
+        let clock = FakeClock::default();
+        let queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut wait = PictureWait {
+            input_pending: Some(std::sync::Arc::new({
+                let queued = queued.clone();
+                move || queued.load(std::sync::atomic::Ordering::Relaxed)
+            })),
+            ..Default::default()
+        };
+        let warnings = Cell::new(0);
+        let start = clock.now();
+        assert!(submit(&mut wait, &clock, 0, &warnings, |_| {
+            if clock.now() - start >= Duration::from_millis(17) {
+                queued.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(Output::NeedInput)
+        })?
+        .is_empty());
+        assert_eq!(clock.now() - start, Duration::from_millis(17));
+        let mut ready = [0, 1].into_iter();
+        let pictures = submit(&mut wait, &clock, 1, &warnings, |deadline| {
+            if clock.now() - start < Duration::from_millis(300) {
+                assert_eq!(deadline, start + Duration::from_millis(980));
+                return Ok(Output::NeedInput);
+            }
+            Ok(ready
+                .next()
+                .map_or(Output::NeedInput, |t| Output::Picture(t, t)))
+        })?;
+        assert_eq!(pictures, [(0, 0), (1, 1)]);
+        assert_eq!(wait.pending, None);
+        assert_eq!(clock.now() - start, Duration::from_millis(300));
+        assert_eq!(warnings.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_startup_deadline_does_not_skip_ready_output() -> Result<()> {
+        let clock = FakeClock::default();
+        let mut wait = PictureWait {
+            input_pending: Some(std::sync::Arc::new(|| true)),
+            ..Default::default()
+        };
+        let warnings = Cell::new(0);
+        assert!(submit(&mut wait, &clock, 0, &warnings, |_| Ok(Output::NeedInput))?.is_empty());
+        clock.sleep(DECODE);
+        let mut ready = [0, 1].into_iter();
+        let pictures = submit(&mut wait, &clock, 1, &warnings, |_| {
+            Ok(ready
+                .next()
+                .map_or(Output::NeedInput, |t| Output::Picture(t, t)))
+        })?;
+        assert_eq!(pictures, [(0, 0), (1, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_completing_at_the_deadline_is_returned_without_another_call() -> Result<()> {
+        let clock = FakeClock::default();
+        let mut wait = PictureWait::default();
+        let pictures = submit(&mut wait, &clock, 0, &Cell::new(0), |deadline| {
+            clock.sleep(deadline - clock.now());
+            Ok(Output::Picture(0, 0))
+        })?;
+        assert_eq!(pictures, [(0, 0)]);
+        assert_eq!(wait.pending, None);
+        Ok(())
+    }
+
+    #[test]
+    fn prolonged_probing_warns_without_claiming_a_fixed_delay() -> Result<()> {
+        let clock = FakeClock::default();
+        let mut wait = PictureWait::default();
+        let warnings = Cell::new(0);
+        for time in 0..10 {
+            assert!(submit(&mut wait, &clock, time, &warnings, |_| Ok(
+                Output::NeedInput
+            ))?
+            .is_empty());
+            assert_eq!(wait.warned_probing, time >= 7);
+        }
+        assert_eq!(warnings.get(), 0);
+        assert_eq!(prompt(&mut wait, &clock, 10, &warnings)?, [(10, 10)]);
+        assert!(wait.disabled_reason.is_none());
+        assert_eq!(wait.misses, 0);
         Ok(())
     }
 

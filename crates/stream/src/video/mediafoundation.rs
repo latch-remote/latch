@@ -110,12 +110,14 @@ impl Drop for SharedSurface {
 type Pictures = Vec<(i64, DecodedNv12)>;
 
 struct Request {
+    input_pending: Option<super::InputPending>,
     bytes: Vec<u8>,
     time: i64,
     deadline: Instant,
     reply: mpsc::SyncSender<Result<(Pictures, &'static str)>>,
 }
 pub struct MfDecoder {
+    pub(super) input_pending: Option<super::InputPending>,
     requests: Option<mpsc::Sender<Request>>,
     stream: (Codec, u32, u32, u8),
     name: &'static str,
@@ -188,6 +190,7 @@ impl MfDecoder {
                     return;
                 }
                 for request in receive {
+                    decoder.picture_wait.input_pending = request.input_pending;
                     let result = decoder
                         .decode_until(&request.bytes, request.time, request.deadline)
                         .map(|frame| (frame, decoder.name()))
@@ -202,6 +205,7 @@ impl MfDecoder {
             .context("spawn Media Foundation decoder worker")?;
         Ok(Self {
             requests: Some(requests),
+            input_pending: None,
             stream: (codec, width, height, depth),
             name: worker_deadline::receive(&startup, worker_deadline::STARTUP)
                 .with_context(|| progress.describe())??,
@@ -237,10 +241,12 @@ impl MfDecoder {
             let (codec, width, height, depth) = self.stream;
             let next_time = self.next_time;
             let generation = self.generation;
+            let input_pending = self.input_pending.clone();
             *self = Self::with_stream(codec, width, height, depth)
                 .context(worker_deadline::ReopenFailed)?;
             self.next_time = next_time;
             self.generation = generation;
+            self.input_pending = input_pending;
         }
         let deadline = Instant::now() + worker_deadline::DECODE;
         self.progress.begin("queued access unit");
@@ -248,6 +254,7 @@ impl MfDecoder {
             .as_ref()
             .expect("reopened worker")
             .send(Request {
+                input_pending: self.input_pending.clone(),
                 bytes: annexb.to_vec(),
                 time,
                 deadline,
@@ -1194,8 +1201,8 @@ impl State {
         use latch_codec::bitstream::{low_delay, Format};
         self.progress.phase("normalize parameter sets");
         let bytes = match self.codec {
-            Codec::H264Baseline | Codec::H264High => low_delay(annexb, Format::H264)?,
-            Codec::Hevc => low_delay(annexb, Format::Hevc)?,
+            Codec::H264Baseline | Codec::H264High => low_delay(annexb, Format::H264),
+            Codec::Hevc => low_delay(annexb, Format::Hevc),
             Codec::Av1 => std::borrow::Cow::Borrowed(annexb),
         };
         self.decode_input_until(&bytes, time, deadline)
@@ -1507,7 +1514,7 @@ impl Drop for PanicDiagnostics {
 mod tests {
     use super::*;
     #[test]
-    fn only_valid_explicit_zero_ordering_requires_the_current_picture() -> Result<()> {
+    fn only_valid_explicit_zero_ordering_requires_the_current_picture() {
         use latch_codec::bitstream::{low_delay, Format};
         for (codec, format, bytes) in [
             (
@@ -1522,7 +1529,7 @@ mod tests {
             ),
         ] {
             let mut limits = [false; 2];
-            let fixed = low_delay(bytes, format)?;
+            let fixed = low_delay(bytes, format);
             assert!(expects_picture(codec, &mut limits, &fixed));
             let mut slices = Vec::new();
             for nal in latch_codec::h264::nal::nal_units(&fixed) {
@@ -1564,7 +1571,6 @@ mod tests {
             ),
             "a reordered stream keeps its decoder delay"
         );
-        Ok(())
     }
     #[test]
     fn installed_hardware_decoders_produce_visible_pixels() {
@@ -1624,7 +1630,7 @@ mod tests {
         for (index, unit) in units.into_iter().enumerate() {
             assert!(
                 matches!(
-                    latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)?,
+                    latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264),
                     std::borrow::Cow::Borrowed(_)
                 ),
                 "Linux software SPS already declares zero reordering"
@@ -1816,26 +1822,48 @@ mod tests {
         let mut reference = latch_codec::h264::Decoder::new();
         let mut waiting = std::collections::BTreeMap::new();
         let units = latch_codec::h264::nal::access_units(bytes);
+        assert_eq!(units.len(), 24);
+        let last_time = (units.len() - 1) as i64 * 166667;
+        let start = Instant::now();
+        let mut first = true;
+        let mut check = |pictures: Pictures, waiting: &mut std::collections::BTreeMap<_, _>| {
+            for (time, picture) in pictures {
+                if first {
+                    eprintln!(
+                        "FIRST_PICTURE case=rejected_sps elapsed_us={} sample_time={time}",
+                        start.elapsed().as_micros()
+                    );
+                    first = false;
+                }
+                let expected = waiting.remove(&time).expect("a new, known picture");
+                check_picture(&picture, &expected);
+            }
+        };
         for (index, unit) in units.iter().enumerate() {
             assert_eq!(
-                latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)?
+                latch_codec::bitstream::low_delay(unit, latch_codec::bitstream::Format::H264)
                     .as_ref(),
                 *unit
             );
             let time = index as i64 * 166667;
             let expected = reference.decode(unit)?.expect("reference picture").clone();
             waiting.insert(time, expected);
-            // An SPS left as it was does not promise a picture per call, so take
-            // each one when it comes, as the session does.
-            for (time, picture) in decoder.decode_frames(unit, time)? {
-                let expected = waiting.remove(&time).expect("a new, known picture");
-                check_picture(&picture, &expected);
-            }
+            check(decoder.decode_frames(unit, time)?, &mut waiting);
+        }
+        // Rejected syntax disables polling. NEED_MORE_INPUT on the final
+        // submission can race a worker finishing earlier pictures. Collect
+        // those outputs without feeding another access unit or retrying any
+        // input. Only the last picture may be held until the next input.
+        let deadline = Instant::now() + worker_deadline::DECODE;
+        while waiting.keys().any(|&time| time != last_time) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            check(decoder.decode_frames(&[], last_time)?, &mut waiting);
         }
         assert!(
-            units.len() > 1 && waiting.len() <= 1,
-            "{} never came",
-            waiting.len()
+            waiting.keys().all(|&time| time == last_time),
+            "missing sample times {:?}: {}",
+            waiting.keys(),
+            decoder.diagnostics()
         );
         Ok(())
     }
@@ -1968,7 +1996,7 @@ mod tests {
             let mut calls = Vec::new();
             for (index, bytes) in units.into_iter().enumerate() {
                 let fixed =
-                    latch_codec::bitstream::low_delay(bytes, latch_codec::bitstream::Format::H264)?;
+                    latch_codec::bitstream::low_delay(bytes, latch_codec::bitstream::Format::H264);
                 let pictures = if patch {
                     state.decode(bytes, index as i64 * 166667)?
                 } else {

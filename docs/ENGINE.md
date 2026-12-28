@@ -275,7 +275,9 @@ buffer compatible with the SPS reference count. It sets HEVC VPS/SPS
 sublayer reorder counts to zero and latency-increase-plus-one to one while
 retaining reference storage. Explicit nonzero reordering and any parse or
 validation failure preserve the entire original access unit and emit a
-rate-limited warning with the reason. VideoToolbox, MF, AMF, NVENC and
+warning at most once per reason every five seconds. The process-wide
+`parameter_set_pass_throughs()` counter includes suppressed warnings and
+excludes already-correct access units. VideoToolbox, MF, AMF, NVENC and
 VA-API output passes through this normalization. The Rust encoder already writes the
 H.264 restriction. POC, colour, timing, crop and scaling lists are preserved.
 
@@ -286,23 +288,24 @@ return the current picture before the next access unit is submitted. If
 `ProcessOutput` first reports `MF_E_TRANSFORM_NEED_MORE_INPUT`, it polls the
 same input within the existing one-second access-unit deadline, reserving
 20 ms for the worker reply, for the first picture after creation or output
-type reconfiguration. This includes allocator and MFT thread startup. Steady
-state uses a 50 ms wait. A missed picture retains its identity and keeps
-polling enabled. While it is unresolved, following inputs probe without
-adding any wait. Completion in a pre-input drain or a batch containing the
-current picture restores ordinary polling. Two consecutive inputs returning
-only the previous picture confirm retained pipeline delay and disable
-polling. The warning occurs once per decoder instance and includes the reason.
-A permanent one-picture delay therefore pays at most one approximately
-980 ms cold wait per configuration, or one 50 ms wait if it starts in steady
-state. Neither missing-picture expiry nor switch-off is a decode error, and
-the worker requests no keyframe. While the worker is blocked in a cold wait,
-the session's queue can exceed its age limit. The session then warns that
-the decoder fell behind and resumes at a fresh queued keyframe if available.
-Otherwise recovery costs another keyframe round trip.
-Output-type stream changes re-arm cold-start handling.
-Initial negotiation that continues after a missed first picture retains that
-picture's pending identity and shares the original cold wait.
+type reconfiguration. If another access unit is queued in a live session,
+the worker lets the session submit it. That input can release a retained
+picture. If neither picture is ready, the worker polls until the original
+deadline for the first picture. Synchronous tools and strict pair replay
+have no queue hint and keep the full first-picture wait.
+
+Steady state uses a 50 ms wait. A missed picture retains its identity.
+Following inputs probe without adding another wait. Completion before
+another input or alongside the current picture restores ordinary polling.
+Two consecutive inputs returning only the previous picture confirm retained
+pipeline delay and disable polling for this decoder. Output-type changes
+preserve that decision and any unresolved delay probe. The worker warns
+once when polling stops and once if eight consecutive inputs miss their
+pictures without confirming a fixed delay. Neither condition is a decode
+error. If the session's queue grows too old or exceeds its capacity during
+startup, the session resumes at the newest fresh keyframe that fits in
+the queue. If none is available, it requests a new keyframe.
+
 The decoder still returns every ready picture under its original sample
 time, including on hardware. Ready pictures incur no polling wait. Sequences with unknown or
 nonzero ordering may require further inputs. The session keeps
@@ -345,8 +348,8 @@ A local 60-picture H.264 High recording with `LATCH_MAC_LTR=1` declares
 after rewriting. The original and rewritten SPS are both
 `27640015ac131410050669a80808083c20108420`.
 FFmpeg's live short-term plus long-term reference lists reach 15. The
-opt-in LTR pipeline test asserts that the rewritten buffering covers this
-measured reference use. A decode-only Windows run returned all 60 pictures
+opt-in LTR pipeline test measures the peak. The ordinary codec suite
+replays the recorded SPS and checks buffering against that peak. A decode-only Windows run returned all 60 pictures
 on their own submission through both Media Foundation software and DXVA,
 with at least 40 dB PSNR between their visible pixels. H.264 low-latency settings read back
 as enabled through both APIs.

@@ -7,6 +7,12 @@ fail-fast = false
 # Report a slow test every minute and stop one that hangs after five.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Preserve FIRST_PICTURE timings on successful hosted Windows runs too.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'test(/::(software_mf_round_trip|linux_capture_outputs_keep_their_sample_times_and_pixels|rejected_sps_does_not_fail_viewer_input)$/)'
+success-output = "immediate"
+
 # These two failed now and then on small machines before they ran in parallel.
 # The first override that matches wins, so they come before their suite.
 [[profile.default.overrides]]
