@@ -286,6 +286,9 @@ jobs:
       # independent decoder, never part of Latch.
       - name: ffmpeg for the encoder tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+      # The patched dependency is outside the workspace.
+      - name: Apple Blocks runtime
+        run: cargo test --locked -p block
       - name: test
         run: cargo test --locked --workspace --all-targets --no-fail-fast
 

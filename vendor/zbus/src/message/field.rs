@@ -22,6 +22,8 @@ use zvariant::{ObjectPath, Signature, Type, Value};
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Deserialize_repr, PartialEq, Eq, Serialize_repr, Type)]
 pub(crate) enum FieldCode {
+    /// D-Bus reserves zero as invalid, even for future extensions.
+    Invalid = 0,
     /// Code for [`Field::Path`](enum.Field.html#variant.Path)
     Path = 1,
     /// Code for [`Field::Interface`](enum.Field.html#variant.Interface)
@@ -128,6 +130,7 @@ impl<'f> Serialize for Field<'f> {
 impl<'f> Field<'f> {
     pub(super) fn decode<E: Error>(code: FieldCode, value: Value<'f>) -> Result<Option<Self>, E> {
         Ok(Some(match code {
+            FieldCode::Invalid => return Err(E::custom("invalid D-Bus header field code 0")),
             FieldCode::Unknown => return Ok(None),
             FieldCode::Path => Field::Path(ObjectPath::try_from(value).map_err(E::custom)?),
             FieldCode::Interface => {

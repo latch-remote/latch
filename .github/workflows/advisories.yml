@@ -46,16 +46,24 @@ jobs:
           cargo audit
           --ignore RUSTSEC-2026-0194
           --ignore RUSTSEC-2026-0195
-      # cargo-audit skips path dependencies. Watch the upstream release too,
+      # cargo-audit skips path dependencies. Watch the upstream releases too,
       # except for the header fix backported in vendor/zbus/PATCH.md. The
       # normal lockfile scan above still rejects any unpatched registry copy.
-      - name: Check for new advisories on the vendored zbus release
+      - name: Check for new advisories on vendored zbus and block
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("vendor/zbus/Cargo.toml", "rb"))["package"]["version"])')
+          vendored_version() {
+            python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "vendor/$1/Cargo.toml"
+          }
+          zbus=$(vendored_version zbus)
+          block=$(vendored_version block)
           cargo audit --no-fetch --file - --ignore RUSTSEC-2026-0724 <<EOF
           version = 4
           [[package]]
           name = "zbus"
-          version = "$version"
+          version = "$zbus"
+          source = "registry+https://github.com/rust-lang/crates.io-index"
+          [[package]]
+          name = "block"
+          version = "$block"
           source = "registry+https://github.com/rust-lang/crates.io-index"
           EOF
