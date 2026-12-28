@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Shared egui theme and widgets for the Latch host and client"
 
 [dependencies]
-latch-core.workspace = true
 # accesskit: the custom slider answers a screen reader's increment and
 # decrement, as egui's own does. eframe turns the feature on anyway.
 egui = { workspace = true, features = ["accesskit"] }

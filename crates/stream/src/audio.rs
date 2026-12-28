@@ -32,6 +32,11 @@ use std::time::{Duration, Instant};
 /// sound stays close to the picture; a Wi-Fi hiccup longer than this is a
 /// click.
 const MAX_QUEUED_MS: usize = 120;
+
+fn queue_limit(rate: u32, channels: usize) -> usize {
+    (rate as usize * MAX_QUEUED_MS / 1000) * channels
+}
+
 const MAX_CHANNELS: usize = latch_codec::audio::MAX_CHANNELS;
 /// Most playback is sped up or slowed down to steer the queue while the
 /// host's and this device's clocks drift apart: 0.2 %, a pitch change too
@@ -227,7 +232,6 @@ impl Player {
             },
             stopped,
         );
-        let per_ms = sample_rate as usize * channels / 1000;
         Ok(Self {
             channels,
             rate: sample_rate,
@@ -241,7 +245,7 @@ impl Player {
             output,
             pulled,
             gain,
-            max_queued: per_ms * MAX_QUEUED_MS,
+            max_queued: queue_limit(sample_rate, channels),
             packets: 0,
             lost: 0,
             undecodable: 0,
@@ -1004,6 +1008,7 @@ struct Mixer {
     out_rate: f64,
     /// Source samples per millisecond.
     per_ms: f64,
+    max_queued: usize,
     /// How far from `prev` towards `next` the output is; a whole frame or
     /// more means it is time to pull.
     pos: f64,
@@ -1055,6 +1060,7 @@ impl Mixer {
             step: src_rate.max(1) as f64 / out_rate.max(1) as f64,
             out_rate: out_rate.max(1) as f64,
             per_ms: src_rate.max(1) as f64 * src_channels as f64 / 1000.0,
+            max_queued: queue_limit(src_rate, src_channels),
             pos: 1.0,
             prev: [0.0; MAX_CHANNELS],
             next: [0.0; MAX_CHANNELS],
@@ -1107,7 +1113,8 @@ impl Mixer {
         }
         let (jitter, slack) = self.plan_ms();
         let samples = need + ((jitter + slack) * self.per_ms) as usize;
-        samples.div_ceil(self.src_channels) * self.src_channels
+        // A stall can inflate measured jitter beyond the entire receive queue.
+        (samples.div_ceil(self.src_channels) * self.src_channels).min(self.max_queued)
     }
 
     fn fill(&mut self, out: &mut [f32]) {
@@ -1142,6 +1149,13 @@ impl Mixer {
             }
             let cushion = self.cushion(need);
             if q.len() < cushion {
+                // When only a full queue will do, a burst crossing the cap
+                // must not trim back to the previous device's smaller target.
+                if cushion == self.max_queued {
+                    self.link
+                        .target_us
+                        .store((MAX_QUEUED_MS * 1000) as u32, Ordering::Relaxed);
+                }
                 drop(q);
                 out.fill(0.0);
                 self.pulled.fetch_add(frames_out as u64, Ordering::Relaxed);
@@ -1287,8 +1301,9 @@ mod tests {
     }
 
     #[test]
-    fn coded_frames_become_samples_and_the_device_pulls_them() {
-        let mut p = Player::new(48_000, 2, 480).unwrap();
+    fn coded_frames_become_samples_in_a_bounded_queue() {
+        let mut p = repair_evaluation::player();
+        p.samples_per_frame = 480;
         let packet = tone_packet(480);
         for _ in 0..10 {
             p.push(&packet);
@@ -1309,7 +1324,15 @@ mod tests {
         let len = p.queue.lock().len();
         assert!(len <= p.max_queued, "{len} > {}", p.max_queued);
         assert_eq!(len % 2, 0);
-        // Where there is a device, the output thread must be pulling.
+    }
+
+    #[test]
+    fn the_device_pulls_coded_audio_when_available() {
+        let mut p = Player::new(48_000, 2, 480).unwrap();
+        let packet = tone_packet(480);
+        for _ in 0..10 {
+            p.push(&packet);
+        }
         let start = Instant::now();
         loop {
             match p.output() {

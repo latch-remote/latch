@@ -21,7 +21,20 @@ GitHub release notes, so each version gets a heading of the form
   and don't leave it at 800×600 when Windows refuses the change.
 - Keep Windows mouse and keyboard input responsive when a foreground game
   denies cursor confinement, including through the elevated input helper.
+- Point to the line and column of invalid settings without copying private
+  settings or folder names into the log. Keep the last working host settings
+  during an in-place save.
+- Have `latch-relay` name invalid options and limits, reject ambiguous key
+  files, and exit with status 2 for configuration mistakes.
+- Hold early relay traffic until both lanes finish setup. Discard it if the
+  connection times out or is cancelled.
+- Keep the host running when a viewer reports an impossible round-trip time,
+  and refuse cursor and picture sizes outside the protocol in the viewer.
+- Stop writing typed text and key codes to the host log when input fails.
 - Fix stretched letter spacing in wrapped menu help text.
+- Keep a paste at the start of a stream from echoing back over the viewer's
+  clipboard. Discard pending text when the host copies an image or files,
+  and show how many bytes were copied when Latch shortens a long paste.
 - Say **Latch isn't answering** instead of **Offline · Turn it on to connect**
   for a machine Tailscale lists as online when no Latch host responds, and skip
   relay warnings and stream recovery for it.
@@ -38,6 +51,22 @@ GitHub release notes, so each version gets a heading of the form
   being recorded, without restarting the service first.
 - Stop the Linux viewer from closing itself when a stalled X server recovers
   while the keyboard is captured.
+- Keep Linux screen sharing and screen readers connected when a D-Bus message
+  includes an unfamiliar header field or flag.
+- Close failed stream connections and stop clipboard sync while reconnecting.
+  Show the reason when a stream cannot restart and keep private host error
+  details out of viewer connection logs.
+- Keep physical key mapping after focus or full-screen changes, match the
+  display at any UI zoom, and keep the pointer aligned across wide displays.
+  Disconnecting during a display change now cancels the restart.
+- Resume sound after a device change or underrun even when network jitter
+  exceeds the playback queue's 120 ms limit.
+- Keep a delayed clipboard poll from replacing a newer paste, and recognize
+  a fresh copy of the original text on Mac and Linux hosts.
+- Restart video at a keyframe after a failed UDP batch. Close the control
+  connection when a write fails so the session can reconnect.
+- When decoding falls behind, resume at a recent queued keyframe if one
+  is available.
 
 ## 6.1.1 (2026-11-16)
 

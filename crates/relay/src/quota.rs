@@ -10,7 +10,7 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"LATCHQ01";
 pub(crate) const MIN_CREDIT: u64 = 2 * 16 * 1024;
-const LEASE: u64 = 64 * 1024;
+pub(crate) const LEASE: u64 = 64 * 1024;
 // Refill at half a batch. The pool and its pending reservation total at most 6 MiB.
 const BATCH: u64 = 4 * 1024 * 1024;
 

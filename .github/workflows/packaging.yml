@@ -47,7 +47,7 @@ jobs:
       - name: Scoop manifest schema
         run: |
           python3 -m pip install --quiet check-jsonschema==0.39.0
-          curl -fsSL -o "$RUNNER_TEMP/scoop-schema.json" \
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/scoop-schema.json" \
             https://raw.githubusercontent.com/ScoopInstaller/Scoop/e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f/schema.json
           check-jsonschema --schemafile "$RUNNER_TEMP/scoop-schema.json" packaging/scoop/latch.json
       - name: desktop entry and icon
@@ -162,8 +162,9 @@ jobs:
         shell: pwsh
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'install-scoop.ps1'
-          Invoke-WebRequest -UseBasicParsing -OutFile $installer `
+          curl.exe -fsSL --retry 3 -o $installer `
             https://raw.githubusercontent.com/ScoopInstaller/Install/1e2f334083d609986d8c8bc9e31ae8e87c39fab4/install.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop installer download failed' }
           & $installer -RunAsAdmin
           Join-Path $env:USERPROFILE 'scoop\shims' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: install the manifest
