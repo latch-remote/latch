@@ -1301,10 +1301,12 @@ fn next_config(
             (cfg, fixed)
         }
         Err(e) => {
+            // The settings reader strips TOML source text and preserves
+            // line and column. Keep only the category for filesystem errors.
             let why = e
                 .downcast_ref::<std::io::Error>()
                 .map(|e| e.kind().to_string())
-                .unwrap_or_else(|| "invalid or incomplete settings".into());
+                .unwrap_or_else(|| e.to_string());
             let line = (problem.as_deref() != Some(why.as_str())).then(|| {
                 format!("host.toml could not be read ({why}); keeping the settings from before")
             });
@@ -2257,17 +2259,19 @@ mod tests {
             ..Default::default()
         };
         let mut problem = None;
-        let (cfg, line) = next_config(
-            good.clone(),
-            Err(anyhow::anyhow!("expected `=`")),
-            &mut problem,
-        );
+        let invalid = || {
+            latch_core::config::parse_lenient::<HostConfig>(
+                "# settings\npower_allowed = [private-value",
+            )
+            .unwrap_err()
+        };
+        let (cfg, line) = next_config(good.clone(), Err(invalid()), &mut problem);
         assert_eq!(cfg, good, "power stays off");
         let line = line.unwrap();
-        assert!(line.contains("invalid or incomplete settings"));
-        assert!(!line.contains("expected `=`"));
+        assert!(line.contains("line 2, column"));
+        assert!(!line.contains("private-value"));
         // The same problem every 5 s is said once.
-        let (cfg, line) = next_config(cfg, Err(anyhow::anyhow!("expected `=`")), &mut problem);
+        let (cfg, line) = next_config(cfg, Err(invalid()), &mut problem);
         assert_eq!(cfg, good);
         assert_eq!(line, None);
         // Fixed: the file's settings, and one line to say so.
