@@ -37,7 +37,7 @@ zbus = { version = "4", default-features = false, features = ["async-io"] }
 async-io = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.58"
+windows-core = "0.62"
 windows = { version = "0.58", features = [
     # COM callbacks (#[implement]): the MFT event callback and the default-
     # device notification. The workspace build gets this from other crates;
