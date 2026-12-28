@@ -42,6 +42,14 @@ GitHub release notes, so each version gets a heading of the form
 - Keep physical key mapping after focus or full-screen changes, match the
   display at any UI zoom, and keep the pointer aligned across wide displays.
   Disconnecting during a display change now cancels the restart.
+- Resume sound after a device change or underrun even when network jitter
+  exceeds the playback queue's 120 ms limit.
+- Keep a delayed clipboard poll from replacing a newer paste, and recognize
+  a fresh copy of the original text on Mac and Linux hosts.
+- Restart video at a keyframe after a failed UDP batch. Close the control
+  connection when a write fails so the session can reconnect.
+- When decoding falls behind, resume at a recent queued keyframe if one
+  is available.
 
 ## 6.1.1 (2026-11-16)
 
