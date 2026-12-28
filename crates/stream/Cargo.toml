@@ -14,7 +14,6 @@ latch-proto.workspace = true
 latch-codec.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
-rand.workspace = true
 parking_lot.workspace = true
 serde_json.workspace = true
 serde.workspace = true
@@ -43,7 +42,6 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_Media_Multimedia",
-    "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -68,5 +66,6 @@ evdev = "0.13"
 alsa = "0.11"
 
 [dev-dependencies]
+rand.workspace = true
 rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
 tracing-subscriber.workspace = true

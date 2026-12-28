@@ -375,6 +375,80 @@ fn a_stuck_media_thread_is_left_behind_at_the_deadline() {
 }
 
 #[test]
+fn failed_control_write_releases_the_reader_even_if_the_peer_stays_open() {
+    use std::io::Read;
+
+    let session = session("127.0.0.1:9".parse().unwrap());
+    let (mut host, _peer) = sockets();
+    *session.control_writer.lock() = Some(host.try_clone().unwrap());
+    host.shutdown(Shutdown::Write).unwrap();
+    assert!(!session.send_tcp(&Message::Keepalive));
+    host.set_nonblocking(true).unwrap();
+    match host.read(&mut [0]) {
+        Ok(0) => {}
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {}
+        result => panic!("reader still waiting on the peer: {result:?}"),
+    }
+}
+
+#[test]
+fn backpressure_retries_only_the_unsent_suffix_and_stops_at_the_limit() {
+    let session = session("127.0.0.1:9".parse().unwrap());
+    let packets = [vec![1], vec![2, 2], vec![3, 3, 3]];
+    let mut attempts = [Ok(1), Err(std::io::ErrorKind::WouldBlock), Ok(2)].into_iter();
+    assert!(send_batch(&session, &packets, |remaining| {
+        let result = attempts.next().unwrap();
+        assert_eq!(
+            remaining,
+            if attempts.len() == 2 {
+                &packets[..]
+            } else {
+                &packets[1..]
+            }
+        );
+        result.map_err(Into::into)
+    }));
+    assert_eq!(session.bytes.load(Ordering::Relaxed), 6);
+    assert_eq!(session.transport.retries.load(Ordering::Relaxed), 1);
+    let mut blocked = 0;
+    assert!(!send_batch(&session, &packets, |_| {
+        blocked += 1;
+        assert!(blocked <= 3);
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }));
+    assert_eq!(blocked, 3);
+    assert_eq!(session.bytes.load(Ordering::Relaxed), 6);
+}
+
+#[test]
+fn failed_video_batch_releases_backpressure_and_invalidates_queued_references() {
+    let server = Server::bind(0, test_options::options()).unwrap();
+    // An IPv6 destination on the IPv4 socket fails without sending any traffic.
+    let mut session = session("[::1]:9".parse().unwrap());
+    Arc::get_mut(&mut session).unwrap().recovery.enabled = true;
+    let (tx, rx) = mpsc::sync_channel(2);
+    for picture in 0..2 {
+        let frame = EncodedVideo {
+            data: vec![1; 64_000],
+            keyframe: picture == 0,
+            captured: Instant::now(),
+            picture,
+            generation: 0,
+            recovery: None,
+        };
+        session.transport.pending.fetch_add(1, Ordering::Release);
+        tx.send((frame, Instant::now())).unwrap();
+    }
+    drop(tx);
+    paced_video(&server, &session, rx);
+    assert_eq!(session.transport.pending.load(Ordering::Acquire), 0);
+    assert!(session.keyframe.load(Ordering::Acquire));
+    assert_eq!(session.frames.load(Ordering::Relaxed), 0);
+    assert!(session.recovery.sent.lock().is_empty());
+    assert_eq!(session.transport.errors.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn relay_control_backlog_ends_cleanly_at_its_bound() {
     let session = session("127.0.0.1:9".parse().unwrap());
     let mut inbox = VecDeque::new();
@@ -523,6 +597,76 @@ fn an_explicit_viewer_end_keeps_normal_completion() {
     let _ = peer.shutdown(Shutdown::Both);
     worker.join().unwrap();
     assert!(matches!(ended, Message::End(e) if e.code == end::ENDED));
+}
+
+#[test]
+fn an_impossible_report_cannot_stop_the_host_and_a_viewer_reason_stays_on_one_line() {
+    let server = Server::bind(0, test_options::options()).unwrap();
+    let session = session("127.0.0.1:9".parse().unwrap());
+    let (host, mut peer) = sockets();
+    let accept: Accept = serde_json::from_value(serde_json::json!({
+        "session": 7, "token": "00000000000000000000000000000000",
+        "codec": "h264-baseline", "width": 64, "height": 64, "fps": 30,
+        "bitrate_kbps": 2000, "encoder": "test", "audio": null
+    }))
+    .unwrap();
+    let worker =
+        std::thread::spawn(move || server.control(&session, host, accept, None, || (None, None)));
+    // Finite as an f32, but far past the longest Duration.
+    control::write_message(
+        &mut peer,
+        &Message::Report(control::Report {
+            rtt_ms: 3e38,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    loop {
+        if matches!(
+            control::read_message(&mut peer).expect("the host answers the report"),
+            Message::Report(_)
+        ) {
+            break;
+        }
+    }
+    control::write_message(
+        &mut peer,
+        &Message::End(End {
+            code: end::ENDED,
+            message: format!("done\n2026-01-01 ERROR forged{}", "x".repeat(1000)),
+        }),
+    )
+    .unwrap();
+    while !matches!(control::read_message(&mut peer).unwrap(), Message::End(_)) {}
+    let _ = peer.shutdown(Shutdown::Both);
+    let reason = worker.join().unwrap();
+    assert!(
+        reason.starts_with("done 2026-01-01 ERROR forged"),
+        "{reason}"
+    );
+    assert_eq!(reason.chars().count(), 200);
+}
+
+#[test]
+fn a_viewer_name_cannot_forge_log_lines() {
+    let ip = IpAddr::from([192, 0, 2, 1]);
+    assert_eq!(display_name(" Ada's Mac ", ip), "Ada's Mac");
+    assert_eq!(display_name("Ada\r\nERROR\u{1b}[2J", ip), "Ada  ERROR [2J");
+    for blank in ["", "  ", "\n\0"] {
+        assert_eq!(display_name(blank, ip), "192.0.2.1");
+    }
+}
+
+#[test]
+fn failed_input_is_logged_by_kind_without_what_was_typed() {
+    let typed = input::Event::Text("private-marker".into());
+    assert_eq!(typed.kind(), "text");
+    let key = |vk| input::Event::Key {
+        vk,
+        down: true,
+        modifiers: 0,
+    };
+    assert_eq!(key(65).kind(), key(66).kind());
 }
 
 #[test]
@@ -925,6 +1069,13 @@ fn idle_requests_are_prompt_and_each_encoded_frame_updates_mapping_and_is_sent()
         if let Datagram::Video { shard, .. } = wire::parse(&buf[..n]).unwrap() {
             seen[shard.frame as usize] = true;
         }
+    }
+    // One packet can arrive while the rest of its frame is still being sent,
+    // and a frame cut short by stopping does not count as sent.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.frames.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "the keyframe was not sent whole");
+        std::thread::sleep(Duration::from_millis(1));
     }
     session.stop.store(true, Ordering::Release);
     worker.join().unwrap();

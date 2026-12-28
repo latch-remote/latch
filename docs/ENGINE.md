@@ -302,8 +302,10 @@ pipeline delay and disable polling for this decoder. Output-type changes
 preserve that decision and any unresolved delay probe. The worker warns
 once when polling stops and once if eight consecutive inputs miss their
 pictures without confirming a fixed delay. Neither condition is a decode
-error. A genuinely slow startup can still exceed the session queue's age
-limit and trigger a keyframe request.
+error. If the session's queue grows too old or exceeds its capacity during
+startup, the session resumes at the newest fresh keyframe that fits in
+the queue. If none is available, it requests a new keyframe.
+
 The decoder still returns every ready picture under its original sample
 time, including on hardware. Ready pictures incur no polling wait. Sequences with unknown or
 nonzero ordering may require further inputs. The session keeps
@@ -691,7 +693,9 @@ presentation verification remains outstanding.
 The queue of encoded frames waiting for the decoder is bounded by age: three
 frame intervals, clamped to 12–100 ms. Up to eight frames may wait, so the
 burst a network stall releases is decoded rather than discarded. Past either
-bound the reference chain is reset and a keyframe requested. A rolling 60-service-time window
+bound the viewer keeps the newest keyframe and the frames after it if they
+fit both limits. Otherwise it drops the queue and requests a keyframe.
+A rolling 60-service-time window
 reports overload when mean decode time exceeds the negotiated frame interval
 by 10%, once per attempt. Stats show decode p95 over each stats window and a
 local throughput estimate. This detection does **not** lower the host's frame rate:

@@ -216,6 +216,7 @@ pub(crate) struct TlsSocket {
     pub transferred: u64,
     handshake_bytes: usize,
     plaintext: usize,
+    peer_closed: bool,
     control_after: Option<Instant>,
     small_record_received: bool,
     large_write_after_small: bool,
@@ -240,6 +241,7 @@ impl TlsSocket {
             transferred: 0,
             handshake_bytes: 0,
             plaintext: 0,
+            peer_closed: false,
             control_after: None,
             small_record_received: false,
             large_write_after_small: false,
@@ -291,6 +293,11 @@ impl TlsSocket {
     }
 
     pub fn pump(&mut self, quota: Option<&mut crate::quota::Quota>) -> io::Result<()> {
+        // rustls stops requesting socket reads after close_notify. A waiting
+        // lane may never call read_record, so observe EOF in the pump too.
+        if self.peer_closed && self.plaintext == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         if let Some(quota) = quota {
             match quota.credit(&mut self.credit, &mut self.credit_epoch) {
                 Ok(()) => (),
@@ -350,7 +357,7 @@ impl TlsSocket {
                     })
                 }
                 Ok(_) => {
-                    self.plaintext = self
+                    let state = self
                         .conn
                         .process_new_packets()
                         .map_err(|error| match error {
@@ -361,8 +368,12 @@ impl TlsSocket {
                                 rustls::InvalidMessage::InvalidContentType,
                             ) if was_handshaking => crate::Failure::CaptivePortal.error(),
                             _ => crate::Failure::TlsRejected.error(),
-                        })?
-                        .plaintext_bytes_to_read();
+                        })?;
+                    self.plaintext = state.plaintext_bytes_to_read();
+                    self.peer_closed = state.peer_has_closed();
+                    if self.peer_closed && self.plaintext == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                 Err(e)
@@ -706,6 +717,34 @@ mod tests {
         }
         Ok((client, server))
     }
+    #[test]
+    fn tls_half_close_ends_a_waiting_lane_after_buffered_records() {
+        for final_record in [false, true] {
+            let (mut client, mut server) = tls_pair("localhost").unwrap();
+            if final_record {
+                server.conn.writer().write_all(&[0, 0, 0, 1, 7]).unwrap();
+            }
+            server.conn.send_close_notify();
+            let until = Instant::now() + Duration::from_secs(2);
+            let mut delivered = false;
+            loop {
+                assert!(Instant::now() < until);
+                server.pump(None).unwrap();
+                if let Err(error) = client.pump(None) {
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                    break;
+                }
+                // The socket remains open. A waiting lane does not poll for records.
+                if client.buffered_read() {
+                    assert_eq!(client.read_record().unwrap().unwrap(), [7]);
+                    assert!(!delivered);
+                    delivered = true;
+                }
+            }
+            assert_eq!(delivered, final_record);
+        }
+    }
+
     #[test]
     fn tls_hostname_verification_remains_enabled() {
         assert!(matches!(tls_pair("wrong.example"),Err(e) if e.kind()==io::ErrorKind::InvalidData));

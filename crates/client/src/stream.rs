@@ -152,11 +152,8 @@ impl ReconnectState {
 
     pub fn remaining_secs(&self, now: Instant) -> u64 {
         let rem = self.remaining(now);
-        if rem.is_zero() {
-            0
-        } else {
-            (rem.as_millis() as u64).div_ceil(1000)
-        }
+        // Zero triggers a retry, even on the last sub-millisecond tick.
+        rem.as_secs() + u64::from(rem.subsec_nanos() != 0)
     }
 
     pub fn is_due(&self, now: Instant) -> bool {
@@ -192,6 +189,7 @@ impl Interruption {
 /// What the window knows that the stream screen should show.
 pub struct Env<'a> {
     pub live: &'a Live,
+    pub failure: Option<String>,
     pub cfg: &'a ClientConfig,
     pub fullscreen: bool,
     /// The path as discovery sees it now; fresher than `live.path`.
@@ -450,7 +448,6 @@ impl View {
         }
         crate::macos::stream_owns_keys(false);
         crate::keyboard::owns_keys(false);
-        crate::keyboard::key_positions(false);
         ctx.options_mut(|o| o.zoom_with_keyboard = true);
         self.set_captured(ctx, false);
         self.bar_shown = false;
@@ -458,7 +455,7 @@ impl View {
         self.settings = None;
         self.confirm_install = false;
         self.confirm_disconnect = None;
-        self.interrupted = None;
+        // Focus and fullscreen reset input without cancelling a pending retry.
         self.poor = false;
         self.poor_hinted = false;
         self.toasts.clear();
@@ -822,6 +819,9 @@ impl View {
                                         .font(theme::semibold(theme::text::TITLE))
                                         .color(P.text),
                                 );
+                                if let Some(reason) = &env.failure {
+                                    ui::muted(ui, reason);
+                                }
                                 ui.add_space(space::XS);
                                 ui.horizontal(|ui| {
                                     if ui::primary_button(ui, "Try again").clicked() {
@@ -1885,24 +1885,15 @@ impl View {
         };
         let texture = match &self.cursor_texture {
             Some((serial, handle)) if *serial == shape.serial => Some(handle.clone()),
-            _ => {
-                if let Ok(rgba) = latch_proto::base64::decode(&shape.rgba) {
-                    if rgba.len() == (shape.width as usize) * (shape.height as usize) * 4 {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [shape.width as usize, shape.height as usize],
-                            &rgba,
-                        );
-                        let handle =
-                            ctx.load_texture("host-cursor", image, egui::TextureOptions::LINEAR);
-                        self.cursor_texture = Some((shape.serial, handle.clone()));
-                        Some(handle)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            _ => shape.decode_rgba().ok().map(|rgba| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [shape.width as usize, shape.height as usize],
+                    &rgba,
+                );
+                let handle = ctx.load_texture("host-cursor", image, egui::TextureOptions::LINEAR);
+                self.cursor_texture = Some((shape.serial, handle.clone()));
+                handle
+            }),
         };
         if let Some(texture) = texture {
             let rect = host_cursor_rect(
@@ -2713,12 +2704,14 @@ pub(crate) fn mouse_position_in_video(p: Pos2, video: Rect, ppp: f32) -> (i16, i
     let height = ((video.height() * ppp).round() as i16).max(2);
     // Rect's far edges are inclusive, but pixels are zero-based. Latch
     // sends width - 1 and height - 1 as the coordinate limits on the wire.
-    let x = ((p.x - video.left()) * ppp)
-        .round()
-        .clamp(0.0, f32::from(width - 1)) as i16;
-    let y = ((p.y - video.top()) * ppp)
-        .round()
-        .clamp(0.0, f32::from(height - 1)) as i16;
+    // A window spanning displays can exceed the signed wire dimensions.
+    // Compress that axis uniformly so its last pixels remain reachable.
+    let axis = |offset: f32, extent: f32, pixels: i16| {
+        let scale = ppp.min(f32::from(i16::MAX) / extent);
+        (offset * scale).round().clamp(0.0, f32::from(pixels - 1)) as i16
+    };
+    let x = axis(p.x - video.left(), video.width(), width);
+    let y = axis(p.y - video.top(), video.height(), height);
     (x, y, width, height)
 }
 
@@ -3347,6 +3340,8 @@ pub(crate) mod tests {
         for invalid in [
             "base64",
             "length",
+            "empty",
+            "overflow",
             "missing",
             "geometry",
             "off-output",
@@ -3357,6 +3352,11 @@ pub(crate) mod tests {
                 shape.rgba = "?".into();
             }
             if invalid == "length" {
+                shape.rgba.clear();
+            }
+            if invalid == "empty" || invalid == "overflow" {
+                let side = if invalid == "empty" { 0 } else { 1 << 31 };
+                (shape.width, shape.height) = (side, side);
                 shape.rgba.clear();
             }
             let cursor = CursorState {
@@ -3544,6 +3544,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mouse_coordinates_keep_the_full_range_across_wide_hidpi_displays() {
+        let video = Rect::from_min_size(Pos2::new(-8000.0, 40.0), Vec2::new(20000.0, 1080.0));
+        let (x, y, width, height) = mouse_position_in_video(video.center(), video, 2.0);
+        assert_eq!((width, height), (i16::MAX, 2160));
+        assert!((x - width / 2).abs() <= 1);
+        assert_eq!(y, 1080);
+        assert_eq!(mouse_position_in_video(video.max, video, 2.0).0, width - 1);
+    }
+
+    #[test]
     fn mouse_coordinates_stop_at_the_last_pixel_on_every_edge() {
         for size in [Vec2::new(1512.0, 982.0), Vec2::new(2400.0, 1080.0)] {
             let screen = Rect::from_min_size(Pos2::new(17.0, 33.0), size);
@@ -3708,6 +3718,7 @@ pub(crate) mod tests {
         } = f;
         let env = Env {
             live: live.as_ref().unwrap(),
+            failure: None,
             cfg,
             fullscreen: *fullscreen,
             path: None,
@@ -5069,6 +5080,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn focus_loss_releases_modifiers_without_downgrading_the_keyboard() {
+        let (mut h, tap) = recording(View::default(), true);
+        crate::keyboard::test_install(true);
+        h.state().view.held.physical_key(&*tap, 0xa1, true, 0xa1);
+        tap.take();
+        frame(&mut h, vec![Event::WindowFocused(false)], Modifiers::NONE);
+        assert_eq!(tap.take(), [Sent::Key(0xa1, false, 0), Sent::ReleaseAll]);
+        assert!(crate::keyboard::available());
+        crate::keyboard::test_install(false);
+    }
+
+    #[test]
     fn native_sided_keys_release_on_focus_loss_and_disconnect() {
         for os in ["windows", "macos", "linux"] {
             let (mut h, tap) = recording_on(View::default(), true, os);
@@ -6332,6 +6355,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fullscreen_input_reset_preserves_retry_deadline_and_attempt() {
+        let mut view = View::default();
+        let now = Instant::now();
+        view.handle_interruption_at(now);
+        view.handle_interruption_at(now + Duration::from_secs(2));
+        let pending = view.interrupted.clone();
+        view.reset(&egui::Context::default(), None);
+        assert_eq!(view.interrupted, pending);
+    }
+
+    #[test]
     fn reconnect_state_transitions_countdown_and_attempts() {
         let mut view = View::default();
         let t0 = Instant::now();
@@ -6345,6 +6379,7 @@ pub(crate) mod tests {
         assert_eq!(s1.deadline, t0 + Duration::from_secs(2));
         assert_eq!(s1.remaining_secs(t0), 2);
         assert_eq!(s1.remaining_secs(t0 + Duration::from_millis(1500)), 1);
+        assert_eq!(s1.remaining_secs(s1.deadline - Duration::from_micros(1)), 1);
         assert_eq!(s1.remaining_secs(t0 + Duration::from_secs(2)), 0);
         assert!(s1.is_due(t0 + Duration::from_secs(2)));
 
