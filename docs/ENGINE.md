@@ -297,9 +297,9 @@ A permanent one-picture delay therefore pays at most one approximately
 980 ms cold wait per configuration, or one 50 ms wait if it starts in steady
 state. Neither missing-picture expiry nor switch-off is a decode error, and
 the worker requests no keyframe. While the worker is blocked in a cold wait,
-the session's queue can exceed its age limit. The session then clears it,
-warns that the decoder fell behind and requests a keyframe, so a permanent
-one-picture delay also costs one keyframe round trip per configuration.
+the session's queue can exceed its age limit. The session then warns that
+the decoder fell behind and resumes at a fresh queued keyframe if available.
+Otherwise recovery costs another keyframe round trip.
 Output-type stream changes re-arm cold-start handling.
 Initial negotiation that continues after a missed first picture retains that
 picture's pending identity and shares the original cold wait.
@@ -690,7 +690,9 @@ presentation verification remains outstanding.
 The queue of encoded frames waiting for the decoder is bounded by age: three
 frame intervals, clamped to 12–100 ms. Up to eight frames may wait, so the
 burst a network stall releases is decoded rather than discarded. Past either
-bound the reference chain is reset and a keyframe requested. A rolling 60-service-time window
+bound the viewer keeps the newest keyframe and the frames after it if they
+fit both limits. Otherwise it drops the queue and requests a keyframe.
+A rolling 60-service-time window
 reports overload when mean decode time exceeds the negotiated frame interval
 by 10%, once per attempt. Stats show decode p95 over each stats window and a
 local throughput estimate. This detection does **not** lower the host's frame rate:

@@ -20,7 +20,7 @@ use latch_core::api::{Clipboard, CLIPBOARD_PATH};
 use latch_core::{http, CONTROL_PORT};
 use parking_lot::Mutex;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,7 @@ struct Shared {
     /// While the Mac's count still reads this, the PC's clipboard is the
     /// newer of the two and a paste leaves it alone.
     pc_newer_than: Option<isize>,
+    pastes: u64,
     /// The newest paste whose text has reached the PC, or failed to.
     ready: u64,
     /// The newest paste the window stopped waiting for.
@@ -135,7 +136,9 @@ pub struct Sync {
     stop: Arc<AtomicBool>,
     /// Repainted when a paste's text has arrived.
     ctx: egui::Context,
-    pastes: AtomicU64,
+    /// Only workers take this lock. Serialize POSTs and remember the last
+    /// successful one so a GET that crossed it cannot undo the paste.
+    writes: Arc<Mutex<u64>>,
     #[cfg(test)]
     pub(crate) pair_sender: Option<std::sync::mpsc::Sender<Clipboard>>,
 }
@@ -145,13 +148,15 @@ impl Sync {
     pub fn spawn(ip: Ipv4Addr, ctx: egui::Context) -> Self {
         let shared: Arc<Mutex<Shared>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
+        let writes: Arc<Mutex<u64>> = Arc::default();
         {
             let shared = shared.clone();
             let stop = stop.clone();
             let ctx = ctx.clone();
+            let writes = writes.clone();
             std::thread::Builder::new()
                 .name("clipboard".into())
-                .spawn(move || poll_loop(ip, shared, stop, ctx))
+                .spawn(move || poll_loop(ip, shared, writes, stop, ctx))
                 .expect("spawn clipboard thread");
         }
         Self {
@@ -159,7 +164,7 @@ impl Sync {
             shared,
             stop,
             ctx,
-            pastes: AtomicU64::new(0),
+            writes,
             #[cfg(test)]
             pair_sender: None,
         }
@@ -220,15 +225,17 @@ impl Sync {
     /// `text` (an image or nothing on the Mac) is never sent.
     pub fn push(&self, text: String, mac_count: Option<isize>) -> Paste {
         let fitted = Clipboard::fit(&text, 0);
-        let sh = self.shared.lock();
+        let mut sh = self.shared.lock();
         if self.stopped() || !sh.needs(&fitted, mac_count) {
             return Paste::Now;
         }
-        let id = self.pastes.fetch_add(1, Ordering::Relaxed) + 1;
+        sh.pastes += 1;
+        let id = sh.pastes;
         // A ⌘C just sent may not have been read yet: wait for that read
         // before deciding, or the Mac's older text would replace it.
         let poke = (sh.polled != sh.pokes).then_some((sh.pokes, sh.last_seq));
         drop(sh);
+        let writes = self.writes.clone();
         let (shared, stop, ctx, ip) = (
             self.shared.clone(),
             self.stop.clone(),
@@ -247,20 +254,21 @@ impl Sync {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            let before = {
+            let mut written = writes.lock();
+            {
                 let mut sh = shared.lock();
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) || sh.pastes != id {
                     return;
                 }
                 if sh.unsupported || poke.is_some_and(|(_, seq)| sh.last_seq != seq) {
                     // The PC copied something or cannot sync: paste what it has.
                     sh.finish(id);
                     drop(sh);
+                    drop(written);
                     ctx.request_repaint();
                     return;
                 }
-                sh.sending(&fitted)
-            };
+            }
             #[cfg(test)]
             let result = if let Some(sender) = pair_sender {
                 // In-memory HTTP peer for the real paste path, including its JSON encoding.
@@ -273,20 +281,14 @@ impl Sync {
             #[cfg(not(test))]
             let result = send(ip, &fitted);
             let mut sh = shared.lock();
-            match result {
-                Ok(()) => sh.sent(&fitted, id),
-                Err(e) => {
-                    sh.not_sent(&fitted, before);
-                    match e {
-                        Fail::Unsupported => sh.unsupported = true,
-                        Fail::Other(e) => {
-                            tracing::warn!("clipboard to PC: {e}");
-                            sh.note = Some((format!("Clipboard not sent: {e}"), Instant::now()));
-                        }
-                    }
-                }
+            if stop.load(Ordering::Relaxed) {
+                return;
             }
-            sh.finish(id);
+            if result.is_ok() {
+                *written = id;
+            }
+            sh.complete(&fitted, id, result);
+            drop(written);
             drop(sh);
             ctx.request_repaint();
         });
@@ -329,18 +331,14 @@ impl Shared {
         !(fitted.text.is_empty()
             || self.unsupported
             || pc_newer
-            || same_text(&self.last, &fitted.text))
-    }
-
-    /// `fitted` is about to be written on the PC: count it as the last text
-    /// now, so the poll does not take the PC reading it back for a copy
-    /// made there. Returns what `last` was, for [`Shared::not_sent`].
-    fn sending(&mut self, fitted: &Clipboard) -> String {
-        self.readback_expected = true;
-        std::mem::replace(&mut self.last, fitted.text.clone())
+            || (self.ready >= self.pastes && same_text(&self.last, &fitted.text)))
     }
 
     fn sent(&mut self, fitted: &Clipboard, id: u64) {
+        self.last.clone_from(&fitted.text);
+        self.readback_expected = true;
+        self.incoming = None;
+        self.pc_copied = false;
         self.pc_newer_than = None;
         let text = if self.gave_up >= id {
             "The clipboard reached the PC after the paste: paste again for it".to_string()
@@ -352,11 +350,16 @@ impl Shared {
         self.note = Some((text, Instant::now()));
     }
 
-    fn not_sent(&mut self, fitted: &Clipboard, before: String) {
-        self.readback_expected = false;
-        if self.last == fitted.text {
-            self.last = before;
+    fn complete(&mut self, fitted: &Clipboard, id: u64, result: Result<(), Fail>) {
+        match result {
+            Ok(()) => self.sent(fitted, id),
+            Err(Fail::Unsupported) => self.unsupported = true,
+            Err(Fail::Other(e)) => {
+                tracing::warn!("clipboard to PC: {e}");
+                self.note = Some((format!("Clipboard not sent: {e}"), Instant::now()));
+            }
         }
+        self.finish(id);
     }
 
     fn finish(&mut self, id: u64) {
@@ -369,7 +372,7 @@ impl Shared {
     fn observe(&mut self, c: Clipboard) -> bool {
         self.selection = c.selection;
         let previous = self.last_seq.replace(c.seq);
-        if previous == Some(c.seq) {
+        if previous == Some(c.seq) && !self.readback_expected {
             return false;
         }
         if self.readback_expected && same_text(&c.text, &self.last) {
@@ -377,12 +380,9 @@ impl Shared {
             self.readback_expected = false;
             return false;
         }
-        if previous.is_none() {
-            // Seed the PC's existing text without importing it or replacing
-            // a paste still in flight with the older text from this poll.
-            if !self.readback_expected {
-                self.last = c.text;
-            }
+        if previous.is_none() && !self.readback_expected {
+            // A successful paste also establishes a baseline for the first poll.
+            self.last = c.text;
             return false;
         }
         self.readback_expected = false;
@@ -453,21 +453,56 @@ fn fetch(ip: Ipv4Addr) -> Result<Clipboard, Fail> {
     }
 }
 
-fn poll_loop(ip: Ipv4Addr, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, ctx: egui::Context) {
+fn poll_once(
+    shared: &Mutex<Shared>,
+    writes: &Mutex<u64>,
+    stop: &AtomicBool,
+    read: impl FnOnce() -> Result<Clipboard, Fail>,
+) -> Option<Result<bool, Fail>> {
+    let before = *writes.lock();
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pokes = shared.lock().pokes;
+    let result = read();
+    let written = writes.lock();
+    if *written != before || stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Publish the poll and its result together, before a waiting paste
+    // decides whether the host copied something new.
+    let mut sh = shared.lock();
+    sh.polled = pokes;
+    if matches!(result, Err(Fail::Unsupported)) {
+        sh.unsupported = true;
+    }
+    Some(result.map(|c| sh.observe(c)))
+}
+
+fn poll_loop(
+    ip: Ipv4Addr,
+    shared: Arc<Mutex<Shared>>,
+    writes: Arc<Mutex<u64>>,
+    stop: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
     #[cfg(test)]
     if std::env::var_os("LATCH_PAIR_RECORD").is_some() {
         // Pair fixtures send to an in-memory peer and never poll their dummy IP.
         return;
     }
     let mut failures = 0u32;
-    let mut pokes_seen = 0u64;
     while !stop.load(Ordering::Relaxed) {
         // Sleep in small steps so a poke or a stop is noticed quickly.
         let mut waited = Duration::ZERO;
         while waited < POLL && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
             waited += Duration::from_millis(100);
-            if shared.lock().pokes != pokes_seen {
+            let poked = {
+                let sh = shared.lock();
+                sh.pokes != sh.polled
+            };
+            if poked {
                 std::thread::sleep(POKE_DELAY);
                 break;
             }
@@ -475,32 +510,21 @@ fn poll_loop(ip: Ipv4Addr, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, ct
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        pokes_seen = shared.lock().pokes;
-        let result = fetch(ip);
-        // Publish the poll and its result together. A paste waiting for
-        // this copy must see the new sequence before it decides to send.
-        let mut sh = shared.lock();
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        sh.polled = pokes_seen;
+        let Some(result) = poll_once(&shared, &writes, &stop, || fetch(ip)) else {
+            continue;
+        };
         match result {
-            Ok(c) => {
+            Ok(changed) => {
                 failures = 0;
-                let changed = sh.observe(c);
-                drop(sh);
                 if changed {
                     ctx.request_repaint();
                 }
             }
             Err(Fail::Unsupported) => {
-                sh.unsupported = true;
-                drop(sh);
                 tracing::info!("clipboard: the host has no /v1/clipboard; sync is off");
                 return;
             }
             Err(Fail::Other(e)) => {
-                drop(sh);
                 failures += 1;
                 if failures == 3 {
                     tracing::warn!("clipboard from PC: {e}");
@@ -583,7 +607,7 @@ mod tests {
             shared: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             ctx: egui::Context::default(),
-            pastes: AtomicU64::new(0),
+            writes: Arc::default(),
             #[cfg(test)]
             pair_sender: None,
         }
@@ -659,6 +683,51 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_paste_supersedes_a_copy_still_waiting_for_the_window() {
+        let s = sync();
+        let mut sh = s.shared.lock();
+        sh.observe(pc("initial", 1));
+        assert!(sh.observe(pc("older copy", 2)));
+        let pasted = Clipboard::fit("newer paste", 0);
+        sh.sent(&pasted, 1);
+        assert!(!sh.observe(pc(&pasted.text, 3)));
+        drop(sh);
+
+        assert!(s.take_incoming().is_none());
+        s.note_mac_clipboard(|| Some(41));
+        assert!(s.shared.lock().needs(&Clipboard::fit("next", 0), Some(41)));
+    }
+
+    #[test]
+    fn a_poll_overtaken_by_a_paste_cannot_echo_or_hide_a_newer_copy() {
+        let mut s = sync();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.pair_sender = Some(tx);
+        let result = poll_once(&s.shared, &s.writes, &s.stop, || {
+            assert_eq!(s.push("paste".into(), None), Paste::Wait(1));
+            let sent = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(sent.text, "paste");
+            Ok(pc("stale", 1))
+        });
+        assert!(result.is_none());
+        assert!(s.paste_ready(1));
+        assert!(s.take_incoming().is_none());
+        assert!(s.shared.lock().observe(pc("newer", 3)));
+        assert_eq!(s.take_incoming().as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn copying_the_original_text_after_a_paste_can_reuse_its_sequence() {
+        // Mac and Linux hosts use a hash of the text as the sequence number.
+        let mut sh = Shared::default();
+        sh.observe(pc("original", 7));
+        sh.sent(&Clipboard::fit("paste", 0), 1);
+        assert!(sh.observe(pc("original", 7)));
+        assert_eq!(sh.incoming.take().as_deref(), Some("original"));
+        assert!(!sh.observe(pc("original", 7)));
+    }
+
+    #[test]
     fn a_newer_image_supersedes_text_the_window_has_not_taken() {
         let mut sh = Shared::default();
         sh.observe(pc("", 1));
@@ -674,7 +743,6 @@ mod tests {
         let fitted = Clipboard::fit("from the mac", 0);
         for first_read_is_echo in [false, true] {
             let mut sh = Shared::default();
-            sh.sending(&fitted);
             if !first_read_is_echo {
                 assert!(!sh.observe(pc("old", 1)));
             }
@@ -716,23 +784,18 @@ mod tests {
         let mut sh = Shared::default();
         sh.observe(pc("before", 1));
         let fitted = Clipboard::fit("from the mac", 0);
-        let before = sh.sending(&fitted);
-        assert_eq!(before, "before");
         sh.sent(&fitted, 1);
         assert!(!sh.observe(pc("from the mac", 2)));
         assert!(sh.incoming.is_none() && !sh.pc_copied);
         // A Windows PC reads CRLF back as LF.
         let crlf = Clipboard::fit("a\r\nb", 0);
-        sh.sending(&crlf);
         sh.sent(&crlf, 2);
         assert!(!sh.observe(pc("a\nb", 3)));
         assert!(sh.incoming.is_none());
         assert!(!sh.needs(&Clipboard::fit("a\nb", 0), None));
-        // A send that failed puts the old text back, so the next paste of
-        // the same text tries again.
+        // A failed send leaves the previous text intact and can be retried.
         let fitted = Clipboard::fit("new", 0);
-        let before = sh.sending(&fitted);
-        sh.not_sent(&fitted, before);
+        sh.complete(&fitted, 3, Err(Fail::Other("timeout".into())));
         assert_eq!(sh.last, "a\r\nb");
         assert!(sh.needs(&fitted, None));
     }
@@ -744,7 +807,6 @@ mod tests {
         assert!(fitted.truncated);
         let mut sh = Shared::default();
         sh.observe(pc("", 1));
-        sh.sending(&fitted);
         sh.sent(&fitted, 1);
         assert!(sh.note.as_ref().unwrap().0.contains("first 32768 bytes"));
         // The PC reads back the cut text under a new number.

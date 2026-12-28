@@ -1215,6 +1215,28 @@ impl Event {
         }
     }
 }
+// The lanes confirm independently. A fast lane can already have queued data
+// while the other is still connecting. Only Streaming may deliver that data.
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Connecting,
+    Confirmed(Lane),
+    Ready,
+    Streaming,
+    Closed {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    Drained,
+}
+
+impl Phase {
+    fn terminal(&self) -> bool {
+        matches!(self, Self::Closed { .. } | Self::Drained)
+    }
+}
+
 #[derive(Default)]
 struct State {
     priority: VecDeque<(Vec<u8>, Instant)>,
@@ -1222,15 +1244,14 @@ struct State {
     frame: Option<(InFrame, Instant)>,
     events: VecDeque<Event>,
     event_bytes: usize,
-    ready: u8,
-    closed: Option<(io::ErrorKind, String)>,
-    closed_delivered: bool,
+    phase: Phase,
     frame_ack_elapsed: Option<Duration>,
     setup_rtt: [Option<Duration>; 2],
     connections: [Option<ConnectionInfo>; 2],
     failure: Option<ConnectError>,
 }
 struct Shared {
+    setup_deadline: Instant,
     state: Mutex<State>,
     wake: Condvar,
     cancel: Cancel,
@@ -1240,11 +1261,19 @@ struct Shared {
 impl Shared {
     fn close(&self, e: io::Error, lane: Option<Lane>) {
         let mut state = self.state.lock().unwrap();
-        if state.closed.is_none() {
-            state.failure = Some(ConnectError::from_io(&e));
-            let message = lane.map_or_else(|| e.to_string(), |lane| format!("relay {lane:?}: {e}"));
-            state.closed = Some((e.kind(), message));
+        if state.phase.terminal() {
+            return;
         }
+        let failure = ConnectError::from_io(&e);
+        let message = lane.map_or_else(
+            || failure.to_string(),
+            |lane| format!("relay {lane:?}: {failure}"),
+        );
+        state.failure = Some(failure);
+        state.phase = Phase::Closed {
+            kind: e.kind(),
+            message,
+        };
         self.cancel.cancel();
         state.priority.clear();
         state.priority_bytes = 0;
@@ -1255,7 +1284,7 @@ impl Shared {
     }
     fn event(&self, event: Event) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        if state.closed.is_some() {
+        if state.phase.terminal() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let cost = event.cost();
@@ -1272,14 +1301,17 @@ impl Shared {
     }
     fn ready(&self, lane: Lane) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        if state.closed.is_some() {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        state.ready |= 1 << lane as u8;
-        let ready = state.ready == 3;
-        drop(state);
-        if ready {
-            self.event(Event::Ready)?;
+        match state.phase {
+            Phase::Connecting | Phase::Confirmed(_) if Instant::now() >= self.setup_deadline => {
+                return Err(timeout());
+            }
+            Phase::Connecting => state.phase = Phase::Confirmed(lane),
+            Phase::Confirmed(first) if first != lane => {
+                state.phase = Phase::Ready;
+                self.wake.notify_all();
+            }
+            Phase::Confirmed(_) | Phase::Ready | Phase::Streaming => (),
+            Phase::Closed { .. } | Phase::Drained => return Err(io::ErrorKind::BrokenPipe.into()),
         }
         Ok(())
     }
@@ -1309,6 +1341,7 @@ impl Transport {
             return Err(invalid("invalid attachment lifetime"));
         }
         let shared = Arc::new(Shared {
+            setup_deadline: Instant::now() + config.limits.setup_timeout,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             cancel: Cancel::new(),
@@ -1444,10 +1477,10 @@ impl Transport {
         self.shared.state.lock().unwrap().frame.take().is_some()
     }
     fn can_send(&self, state: &State) -> io::Result<()> {
-        if state.closed.is_some() || self.shared.cancel.is_cancelled() {
+        if state.phase.terminal() || self.shared.cancel.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if state.ready != 3 {
+        if !matches!(state.phase, Phase::Ready | Phase::Streaming) {
             return Err(io::ErrorKind::NotConnected.into());
         }
         Ok(())
@@ -1457,16 +1490,27 @@ impl Transport {
         let started = Instant::now();
         let mut state = self.shared.state.lock().unwrap();
         loop {
-            if let Some(event) = state.events.pop_front() {
-                state.event_bytes -= event.cost();
-                return Some(event);
-            }
-            if let Some((kind, message)) = state.closed.clone() {
-                if state.closed_delivered {
-                    return None;
+            match &mut state.phase {
+                Phase::Connecting | Phase::Confirmed(_) => (),
+                Phase::Ready => {
+                    state.phase = Phase::Streaming;
+                    return Some(Event::Ready);
                 }
-                state.closed_delivered = true;
-                return Some(Event::Closed { kind, message });
+                Phase::Streaming => {
+                    if let Some(event) = state.events.pop_front() {
+                        state.event_bytes -= event.cost();
+                        return Some(event);
+                    }
+                }
+                Phase::Closed { kind, message } => {
+                    let event = Event::Closed {
+                        kind: *kind,
+                        message: std::mem::take(message),
+                    };
+                    state.phase = Phase::Drained;
+                    return Some(event);
+                }
+                Phase::Drained => return None,
             }
             let remaining = duration.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -1578,7 +1622,7 @@ fn run_lane(
     shared: &Shared,
 ) -> io::Result<()> {
     let setup_started = Instant::now();
-    let setup_deadline = setup_started + config.limits.setup_timeout;
+    let setup_deadline = shared.setup_deadline;
     let (mut socket, info) = open(config, &shared.cancel, setup_deadline)?;
     shared.state.lock().unwrap().connections[lane as usize] = Some(info);
     if exchange(
@@ -1957,6 +2001,7 @@ mod tests {
             ..TransportLimits::default()
         };
         Shared {
+            setup_deadline: Instant::now() + limits.setup_timeout,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             cancel: Cancel::new(),
@@ -2007,17 +2052,143 @@ mod tests {
         }
         assert!(incoming.is_none());
     }
-    #[test]
-    fn priority_backpressure_and_whole_unsent_frame_discard() {
-        let transport = Transport {
+    fn local_transport() -> Transport {
+        Transport {
             shared: Arc::new(shared()),
             workers: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn late_second_confirmation_cannot_publish_ready() {
+        let mut transport = local_transport();
+        transport.shared.ready(Lane::Video).unwrap();
+        Arc::get_mut(&mut transport.shared).unwrap().setup_deadline = Instant::now();
+        let error = transport.shared.ready(Lane::Priority).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        transport.shared.close(error, Some(Lane::Priority));
+        assert!(matches!(
+            transport.recv_timeout(Duration::ZERO),
+            Some(Event::Closed {
+                kind: io::ErrorKind::TimedOut,
+                ..
+            })
+        ));
+        assert!(transport.recv_timeout(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn either_lane_can_finish_first_but_ready_always_precedes_payloads() {
+        for (first, second) in [(Lane::Priority, Lane::Video), (Lane::Video, Lane::Priority)] {
+            let transport = local_transport();
+            let shared = &transport.shared;
+            shared.ready(first).unwrap();
+            shared.ready(first).unwrap();
+            let early = if first == Lane::Priority {
+                vec![2, 7]
+            } else {
+                header(1, 0, &[7])
+            };
+            application_record(first, &early, &mut None, shared).unwrap();
+            assert!(transport.recv_timeout(Duration::ZERO).is_none());
+            assert_eq!(
+                transport.try_send_control(&[9]).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            shared.ready(second).unwrap();
+            shared.ready(second).unwrap();
+            assert!(matches!(
+                transport.recv_timeout(Duration::ZERO),
+                Some(Event::Ready)
+            ));
+            match transport.recv_timeout(Duration::ZERO) {
+                Some(Event::Control(bytes)) if first == Lane::Priority => assert_eq!(bytes, [7]),
+                Some(Event::Frame(frame)) if first == Lane::Video => assert_eq!(frame.data, [7]),
+                _ => panic!("missing early payload"),
+            }
+            shared.ready(first).unwrap();
+            assert!(transport.recv_timeout(Duration::ZERO).is_none());
+            assert_eq!(shared.state.lock().unwrap().event_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn cancellation_at_each_setup_boundary_is_terminal_and_isolated() {
+        for stop_after in 0..=5 {
+            let old = local_transport();
+            let shared = &old.shared;
+            for step in 0..stop_after {
+                match step {
+                    0 => shared.ready(Lane::Priority).unwrap(),
+                    1 => shared.event(Event::Control(vec![7])).unwrap(),
+                    2 => shared.ready(Lane::Video).unwrap(),
+                    3 => assert!(matches!(
+                        old.recv_timeout(Duration::ZERO),
+                        Some(Event::Ready)
+                    )),
+                    _ => old.try_send_control(&[8]).unwrap(),
+                }
+            }
+            old.shutdown();
+            let next = local_transport();
+            next.shared.ready(Lane::Video).unwrap();
+            // Late callbacks and a second shutdown cannot revive the old attempt,
+            // replace its first result, or cancel the replacement.
+            assert!(shared.ready(Lane::Video).is_err());
+            assert!(shared.event(Event::Control(vec![9])).is_err());
+            shared.close(io::ErrorKind::UnexpectedEof.into(), Some(Lane::Priority));
+            assert!(matches!(
+                old.recv_timeout(Duration::ZERO),
+                Some(Event::Closed {
+                    kind: io::ErrorKind::Interrupted,
+                    ..
+                })
+            ));
+            old.shutdown();
+            assert!(old.recv_timeout(Duration::ZERO).is_none());
+            assert_eq!(
+                old.try_send_control(&[1]).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            let state = shared.state.lock().unwrap();
+            assert!(state.events.is_empty() && state.priority.is_empty());
+            assert_eq!((state.event_bytes, state.priority_bytes), (0, 0));
+            drop(state);
+            next.shared.ready(Lane::Priority).unwrap();
+            assert!(matches!(
+                next.recv_timeout(Duration::ZERO),
+                Some(Event::Ready)
+            ));
+            assert!(next.recv_timeout(Duration::ZERO).is_none());
+        }
+    }
+
+    #[test]
+    fn a_half_open_attempt_discards_early_data_and_reports_only_the_failure_category() {
+        let transport = local_transport();
+        transport.shared.ready(Lane::Priority).unwrap();
+        transport.shared.event(Event::Datagram(vec![1])).unwrap();
+        transport.shared.close(
+            io::Error::new(io::ErrorKind::UnexpectedEof, "private-marker"),
+            Some(Lane::Video),
+        );
+        let Some(Event::Closed { kind, message }) = transport.recv_timeout(Duration::ZERO) else {
+            panic!("expected terminal close");
         };
+        assert_eq!(kind, io::ErrorKind::UnexpectedEof);
+        assert!(message.contains("Video") && !message.contains("private-marker"));
+        assert!(transport.recv_timeout(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn priority_backpressure_and_whole_unsent_frame_discard() {
+        let transport = local_transport();
         assert_eq!(
             transport.try_send_datagram(&[1]).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
-        transport.shared.state.lock().unwrap().ready = 3;
+        transport.shared.ready(Lane::Priority).unwrap();
+        transport.shared.ready(Lane::Video).unwrap();
         transport.try_send_datagram(&[1; 1200]).unwrap();
         assert_eq!(
             transport.try_send_datagram(&[2; 1200]).unwrap_err().kind(),

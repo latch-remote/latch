@@ -8,6 +8,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::mpsc,
     thread,
     time::Duration,
@@ -20,103 +21,152 @@ const HELP: &str = "latch-relay --cert certificate-chain.pem --key private-key.p
 Explicitly select --listen [::]:443 only after TLS, persistent budget storage\n\
 and operator limits are configured. Initialize the ledger once. Later starts\n\
 require the same retained file. Counters are emitted to stdout every 30 seconds.";
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
-fn bounded_read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+fn bounded_read(option: &str, path: &Path, max: u64) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes)?;
+    let read_error = |error: io::Error| {
+        io::Error::other(format!("cannot read {option} file ({:?})", error.kind()))
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(max as usize + 1));
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
     if bytes.len() as u64 > max {
-        return Err(invalid("operator configuration file exceeds bound"));
+        return Err(invalid(format!("{option} file exceeds {max} bytes")));
     }
     Ok(bytes)
 }
-fn run() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
+
+fn private_key(bytes: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
+    let mut keys = PrivateKeyDer::pem_slice_iter(bytes);
+    match (keys.next(), keys.next()) {
+        (Some(Ok(key)), None) => Ok(key),
+        _ => Err(invalid(
+            "--key requires exactly one unencrypted PEM private key",
+        )),
+    }
+}
+
+fn configuration() -> io::Result<Option<DaemonConfig>> {
+    let mut args = std::env::args_os().skip(1);
     let mut values = HashMap::new();
     let mut initialize = false;
     while let Some(arg) = args.next() {
-        if arg == "--help" || arg == "-h" {
-            println!("{HELP}");
-            return Ok(());
+        let arg = arg.to_str().unwrap_or_default();
+        match arg {
+            "--help" | "-h" => return Ok(None),
+            "--initialize-quota" => {
+                if initialize {
+                    return Err(invalid("duplicate --initialize-quota"));
+                }
+                initialize = true;
+                continue;
+            }
+            "--cert" | "--key" | "--quota-file" | "--listen" | "--monthly-bytes"
+            | "--limits-json" | "--http-listen" | "--acme-webroot" => (),
+            _ => return Err(invalid("unknown relay option, use --help")),
         }
-        if arg == "--initialize-quota" {
-            initialize = true;
-            continue;
-        }
-        if !matches!(
-            arg.as_str(),
-            "--cert"
-                | "--key"
-                | "--quota-file"
-                | "--listen"
-                | "--monthly-bytes"
-                | "--limits-json"
-                | "--http-listen"
-                | "--acme-webroot"
-        ) {
-            return Err(invalid("unknown relay option, use --help"));
-        }
+        // Only the known option name may appear in a diagnostic.
         let value = args
             .next()
-            .ok_or_else(|| invalid("missing relay option value"))?;
-        if values.insert(arg, value).is_some() {
-            return Err(invalid("duplicate relay option"));
+            .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"-"))
+            .ok_or_else(|| invalid(format!("missing value for {arg}")))?;
+        if values.insert(arg.to_owned(), value).is_some() {
+            return Err(invalid(format!("duplicate {arg}")));
         }
     }
     let required = |name: &str| {
         values
             .get(name)
-            .ok_or_else(|| invalid("--cert, --key and --quota-file are required"))
+            .map(Path::new)
+            .ok_or_else(|| invalid(format!("missing {name}, use --help")))
     };
-    let cert = bounded_read(Path::new(required("--cert")?), 128 * 1024)?;
-    let key = bounded_read(Path::new(required("--key")?), 16 * 1024)?;
-    let certificates = CertificateDer::pem_slice_iter(&cert)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid("invalid PEM certificate chain"))?;
-    let key =
-        PrivateKeyDer::from_pem_slice(&key).map_err(|_| invalid("invalid PEM private key"))?;
+    let cert_path = required("--cert")?;
+    let key_path = required("--key")?;
+    let quota_path = required("--quota-file")?;
     let listen: SocketAddr = values
         .get("--listen")
-        .map(String::as_str)
+        .map(|v| v.to_str().unwrap_or_default())
         .unwrap_or("127.0.0.1:8443")
         .parse()
-        .map_err(|_| invalid("invalid listen address"))?;
+        .map_err(|_| invalid("--listen requires an IP address and port"))?;
     let monthly = values
         .get("--monthly-bytes")
-        .map(String::as_str)
+        .map(|v| v.to_str().unwrap_or_default())
         .unwrap_or("10737418240")
         .parse()
-        .map_err(|_| invalid("invalid monthly byte budget"))?;
-    let mut config = DaemonConfig::new(
-        listen,
-        certificates,
-        key,
-        PathBuf::from(required("--quota-file")?),
-        monthly,
-    )?;
-    config.initialize_quota = initialize;
-    config.http_listen = values
+        .map_err(|_| invalid("--monthly-bytes requires a whole number of bytes"))?;
+    if monthly < DaemonConfig::MIN_MONTHLY_BYTES {
+        return Err(invalid(format!(
+            "--monthly-bytes must be at least {}",
+            DaemonConfig::MIN_MONTHLY_BYTES
+        )));
+    }
+    let http_listen = values
         .get("--http-listen")
-        .map(|value| {
-            value
+        .map(|v| {
+            v.to_str()
+                .unwrap_or_default()
                 .parse()
-                .map_err(|_| invalid("invalid HTTP listener address"))
+                .map_err(|_| invalid("--http-listen requires an IP address and port"))
         })
         .transpose()?;
-    config.acme_webroot = values.get("--acme-webroot").map(PathBuf::from);
-    if config.acme_webroot.is_some() && config.http_listen.is_none() {
+    let acme_webroot = values.get("--acme-webroot").map(PathBuf::from);
+    if acme_webroot.is_some() && http_listen.is_none() {
         return Err(invalid("--acme-webroot requires --http-listen"));
     }
-    if let Some(path) = values.get("--limits-json") {
-        let limits: PilotLimits =
-            serde_json::from_slice(&bounded_read(Path::new(path), 16 * 1024)?)
-                .map_err(|_| invalid("invalid pilot limits JSON"))?;
-        config.limits = limits;
+    let limits = if let Some(path) = values.get("--limits-json") {
+        let bytes = bounded_read("--limits-json", Path::new(path), 16 * 1024)?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            invalid(format!(
+                "check --limits-json syntax and fields at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })?
+    } else {
+        PilotLimits::default()
+    };
+    limits
+        .validate()
+        .map_err(|e| invalid(format!("--limits-json: {e}")))?;
+    let cert = bounded_read("--cert", cert_path, 128 * 1024)?;
+    let certificates = CertificateDer::pem_slice_iter(&cert)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("--cert requires a PEM certificate chain"))?;
+    if certificates.is_empty() {
+        return Err(invalid("--cert contains no PEM certificates"));
     }
-    let daemon = Daemon::bind(config)?;
+    let bytes = bounded_read("--key", key_path, 16 * 1024)?;
+    let key = private_key(&bytes)?;
+    let mut config = DaemonConfig::new(listen, certificates, key, quota_path.to_owned(), monthly)
+        .map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            invalid("check that --key matches the first certificate in --cert")
+        } else {
+            error
+        }
+    })?;
+    config.initialize_quota = initialize;
+    config.http_listen = http_listen;
+    config.acme_webroot = acme_webroot;
+    config.limits = limits;
+    Ok(Some(config))
+}
+
+fn run(config: DaemonConfig) -> io::Result<()> {
+    let daemon = Daemon::bind(config).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => io::Error::other(
+            "check --quota-file and any --acme-webroot. Use --initialize-quota only for a new ledger",
+        ),
+        io::ErrorKind::AlreadyExists => io::Error::other(
+            "quota ledger exists. Omit --initialize-quota to reuse it",
+        ),
+        _ => error,
+    })?;
     let metrics = daemon.metrics();
     if let Some(address) = daemon.http_addr()? {
         eprintln!("latch-relay HTTP probe on {address}");
@@ -124,7 +174,9 @@ fn run() -> io::Result<()> {
     eprintln!("latch-relay listening on {}", daemon.local_addr()?);
     let (stop, stopped) = mpsc::channel();
     let logger = thread::spawn(move || {
-        while stopped.recv_timeout(Duration::from_secs(30)).is_err() {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            stopped.recv_timeout(Duration::from_secs(30))
+        {
             println!("{}", metrics.snapshot());
         }
     });
@@ -133,9 +185,33 @@ fn run() -> io::Result<()> {
     let _ = logger.join();
     result
 }
-fn main() {
-    if let Err(error) = run() {
+fn main() -> ExitCode {
+    let config = match configuration() {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("latch-relay: {error}");
+            return if error.kind() == io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    };
+    if let Err(error) = run(config) {
         eprintln!("latch-relay stopped: {error}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+#[test]
+fn key_file_must_select_one_identity() {
+    let pem = include_bytes!("../tests/certs/server-key.pem");
+    assert!(private_key(pem).is_ok());
+    assert!(private_key(&pem.repeat(2)).is_err());
+    assert!(private_key(b"").is_err());
 }

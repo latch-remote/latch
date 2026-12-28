@@ -28,6 +28,7 @@ use latch_proto::video::{
 use latch_proto::wire::{self, Datagram};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(test)]
 use std::io::Write;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1681,9 +1682,14 @@ const PING_EVERY: Duration = Duration::from_millis(500);
 /// frames it held back all at once, and a decoder that is fast enough works
 /// through them, so the count only has to bound memory. What says the
 /// decoder cannot keep up is the age of the oldest frame waiting
-/// ([`decode_max_age`]): past that the queue is dropped and the stream
-/// restarts at a keyframe, rather than the picture falling further behind.
+/// ([`decode_max_age`]). Past either limit, restart at a fresh keyframe.
 const DECODE_QUEUE: usize = 8;
+/// Whether decoders may be sized for the picture a host's `Accept` names.
+fn valid_picture(width: u32, height: u32) -> bool {
+    let sides = 1..=control::MAX_SIDE;
+    sides.contains(&width) && sides.contains(&height)
+}
+
 /// Three frame intervals, between 12 and 100 ms.
 fn decode_max_age(fps: u32) -> Duration {
     Duration::from_secs_f64((3.0 / f64::from(fps.max(1))).clamp(0.012, 0.100))
@@ -2207,6 +2213,28 @@ struct DecodeQueue {
     route_revision: u64,
     frames: VecDeque<(InFrame, Instant)>,
     want_keyframe: bool,
+}
+
+impl DecodeQueue {
+    fn expired(&self, now: Instant, max_age: Duration) -> bool {
+        self.frames
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= max_age)
+    }
+
+    fn restart_at_keyframe(&mut self, now: Instant, max_age: Duration, dropped: &AtomicU64) {
+        let len = self.frames.len();
+        let discard = self
+            .frames
+            .iter()
+            .rposition(|(frame, at)| frame.keyframe && now.saturating_duration_since(*at) < max_age)
+            .filter(|&start| len - start <= DECODE_QUEUE)
+            .unwrap_or(len);
+        tracing::warn!(discard, "the decoder fell behind; restarting at a keyframe");
+        self.frames.drain(..discard);
+        self.want_keyframe = self.frames.is_empty();
+        dropped.fetch_add(discard as u64, Ordering::Relaxed);
+    }
 }
 
 impl Inner {
@@ -2822,7 +2850,9 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     inner.trace_stage("control upgraded");
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(START_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
+    if tcp.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT)).is_err() {
+        return fail("connecting", "could not bound stream control writes".into());
+    }
     let writer = match tcp.try_clone() {
         Ok(writer) => writer,
         Err(_) => {
@@ -2894,6 +2924,15 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let Some(token) = control::token_from_hex(&accept.token) else {
         return fail("starting", "the host sent a malformed session token".into());
     };
+    if !valid_picture(accept.width, accept.height) {
+        return fail(
+            "starting",
+            format!(
+                "the host chose an unsupported picture size, {} × {}",
+                accept.width, accept.height
+            ),
+        );
+    }
     if !codecs.contains(&accept.codec) {
         return fail(
             "starting",
@@ -3123,9 +3162,11 @@ fn send_control(inner: &Inner, message: &Message) -> bool {
     send_tcp(inner, message)
 }
 fn send_tcp(inner: &Inner, message: &Message) -> bool {
-    inner.control_writer.lock().as_mut().is_some_and(|writer| {
-        control::write_message(writer, message).is_ok() && writer.flush().is_ok()
-    })
+    inner
+        .control_writer
+        .lock()
+        .as_mut()
+        .is_some_and(|writer| control::write_tcp(writer, message).is_ok())
 }
 
 fn relay_bandwidth_limited(stats: &Stats) -> bool {
@@ -3254,7 +3295,7 @@ fn control_loop_observed(
         turns += 1;
         if inner.stopping() {
             if let Some(w) = inner.control_writer.lock().as_mut() {
-                let _ = control::write_message(
+                let _ = control::write_tcp(
                     w,
                     &Message::End(control::End {
                         code: control::end::ENDED,
@@ -4197,23 +4238,14 @@ fn deliver_frame(
     arrivals.frame(now);
     let max_age = decode_max_age((1000.0 / inner.stats.lock().frame_budget_ms.max(1.0)) as u32);
     let mut q = inner.queue.lock();
-    if q.frames.len() >= DECODE_QUEUE
-        || q.frames
-            .front()
-            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= max_age)
-    {
-        tracing::warn!("the decoder fell behind; restarting at a keyframe");
-        inner
-            .dropped
-            .fetch_add(q.frames.len() as u64, Ordering::Relaxed);
-        q.frames.clear();
-        q.want_keyframe = true;
-    }
     inner.video_health.lock().last_encoded = Some(now);
     if q.route_revision != inner.relay.lock().revision() {
         return;
     }
     q.frames.push_back((frame, now));
+    if q.frames.len() > DECODE_QUEUE || q.expired(now, max_age) {
+        q.restart_at_keyframe(now, max_age, &inner.dropped);
+    }
     drop(q);
     inner.queue_cv.notify_one();
 }
@@ -4457,15 +4489,9 @@ fn decode(
                 if over() {
                     return;
                 }
-                if q.frames
-                    .front()
-                    .is_some_and(|(_, at)| at.elapsed() >= max_age)
-                {
-                    inner
-                        .dropped
-                        .fetch_add(q.frames.len() as u64, Ordering::Relaxed);
-                    q.frames.clear();
-                    q.want_keyframe = true;
+                let now = Instant::now();
+                if q.expired(now, max_age) {
+                    q.restart_at_keyframe(now, max_age, &inner.dropped);
                 }
                 if let Some(next) = q.frames.pop_front() {
                     if q.want_keyframe && !next.0.keyframe {
@@ -5446,6 +5472,21 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_size_outside_the_protocol_never_reaches_a_decoder() {
+        for (width, height) in [(64, 64), (control::MAX_SIDE, 8704)] {
+            assert!(valid_picture(width, height));
+        }
+        for (width, height) in [
+            (0, 64),
+            (64, 0),
+            (control::MAX_SIDE + 1, 64),
+            (64, u32::MAX),
+        ] {
+            assert!(!valid_picture(width, height), "{width} x {height}");
+        }
+    }
+
+    #[test]
     fn control_loop_reports_stall_after_media_despite_a_portal_and_receives_host_notice() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -5712,6 +5753,48 @@ mod tests {
             assert_eq!(decode_max_age(fps).as_millis(), ms);
         }
         assert_eq!(decode_max_age(0), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_slow_decoder_can_resume_at_the_newest_fresh_keyframe_in_its_backlog() {
+        let start = Instant::now();
+        for (count, interval) in [(DECODE_QUEUE + 1, 1), (4, 10)] {
+            for fresh in [true, false] {
+                let inner = Arc::new(Inner::new(
+                    mpsc::channel().0,
+                    Arc::default(),
+                    Box::new(|| {}),
+                ));
+                inner.stats.lock().frame_budget_ms = 10.0;
+                for i in 0..count {
+                    let frame = InFrame {
+                        frame: i as u32,
+                        keyframe: i == 0 || (fresh && i == count - 2),
+                        data: vec![],
+                        recovery: false,
+                        host_delay: 0,
+                        assembly: Duration::ZERO,
+                    };
+                    deliver_frame(
+                        &inner,
+                        frame,
+                        &mut Throughput::default(),
+                        &mut Arrivals::default(),
+                        &mut Losses::default(),
+                        start + Duration::from_millis(i as u64 * interval),
+                    );
+                }
+                let queue = inner.queue.lock();
+                assert_eq!(queue.want_keyframe, !fresh);
+                let remaining: Vec<_> = queue.frames.iter().map(|(f, _)| f.frame).collect();
+                let keep = if fresh { 2 } else { 0 };
+                assert_eq!(
+                    remaining,
+                    ((count - keep) as u32..count as u32).collect::<Vec<_>>()
+                );
+                assert_eq!(inner.dropped.load(Ordering::Relaxed), (count - keep) as u64);
+            }
+        }
     }
 
     #[test]
