@@ -66,6 +66,18 @@ pub enum Event {
 }
 
 impl Event {
+    /// What sort of event this is, for logs: never what was typed.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::MouseMove { .. } | Event::MousePosition { .. } => "pointer motion",
+            Event::MouseButton { .. } => "mouse button",
+            Event::Key { .. } | Event::UnknownPosition { .. } => "key",
+            Event::Scroll { .. } => "scroll",
+            Event::Text(_) => "text",
+            Event::ReleaseAll => "release",
+        }
+    }
+
     /// Bytes this event takes in an `Input` datagram.
     pub fn wire_len(&self) -> usize {
         match self {

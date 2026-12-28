@@ -1684,6 +1684,12 @@ const PING_EVERY: Duration = Duration::from_millis(500);
 /// decoder cannot keep up is the age of the oldest frame waiting
 /// ([`decode_max_age`]). Past either limit, restart at a fresh keyframe.
 const DECODE_QUEUE: usize = 8;
+/// Whether decoders may be sized for the picture a host's `Accept` names.
+fn valid_picture(width: u32, height: u32) -> bool {
+    let sides = 1..=control::MAX_SIDE;
+    sides.contains(&width) && sides.contains(&height)
+}
+
 /// Three frame intervals, between 12 and 100 ms.
 fn decode_max_age(fps: u32) -> Duration {
     Duration::from_secs_f64((3.0 / f64::from(fps.max(1))).clamp(0.012, 0.100))
@@ -2918,6 +2924,15 @@ fn attempt(inner: &Arc<Inner>, server: &Server, settings: &Settings, excluded: &
     let Some(token) = control::token_from_hex(&accept.token) else {
         return fail("starting", "the host sent a malformed session token".into());
     };
+    if !valid_picture(accept.width, accept.height) {
+        return fail(
+            "starting",
+            format!(
+                "the host chose an unsupported picture size, {} × {}",
+                accept.width, accept.height
+            ),
+        );
+    }
     if !codecs.contains(&accept.codec) {
         return fail(
             "starting",
@@ -5454,6 +5469,21 @@ mod tests {
             "post-sign-in retry was withdrawn: {actions:?}"
         );
         assert!(matches!(actions[0], (2, control::RelayAction::Request)));
+    }
+
+    #[test]
+    fn a_picture_size_outside_the_protocol_never_reaches_a_decoder() {
+        for (width, height) in [(64, 64), (control::MAX_SIDE, 8704)] {
+            assert!(valid_picture(width, height));
+        }
+        for (width, height) in [
+            (0, 64),
+            (64, 0),
+            (control::MAX_SIDE + 1, 64),
+            (64, u32::MAX),
+        ] {
+            assert!(!valid_picture(width, height), "{width} x {height}");
+        }
     }
 
     #[test]

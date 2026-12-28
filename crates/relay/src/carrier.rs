@@ -460,6 +460,21 @@ impl WebSocket {
 mod tests {
     use super::*;
     #[test]
+    fn native_alpn_is_required_and_other_protocols_never_enable_native_framing() {
+        for alpn in [None, Some(HTTP_ALPN), Some(b"unknown".as_slice())] {
+            assert!(State::Native.alpn(alpn).is_err());
+            let mut server = State::Detect;
+            if server.alpn(alpn).is_ok() {
+                assert!(matches!(server, State::HttpServer(_)));
+                assert!(!server.ready());
+            }
+        }
+        let mut server = State::Detect;
+        server.alpn(Some(crate::wire::ALPN)).unwrap();
+        assert!(matches!(server, State::Native));
+    }
+
+    #[test]
     fn websocket_upgrade_matches_rfc6455() {
         assert_eq!(
             accept_key("dGhlIHNhbXBsZSBub25jZQ=="),

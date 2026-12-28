@@ -45,14 +45,16 @@ pub fn data_dir() -> Result<PathBuf> {
                 .flatten()
             {
                 match adopt(&old, &dir) {
-                    Ok(true) => tracing::info!("took over {} as {}", old.display(), dir.display()),
+                    Ok(true) => tracing::info!("migrated the previous Latch data directory"),
                     Ok(false) => {}
-                    Err(e) => tracing::warn!("could not take over {}: {e:#}", old.display()),
+                    Err(e) => {
+                        tracing::warn!("could not migrate the previous Latch data directory: {e:#}")
+                    }
                 }
             }
         });
     }
-    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+    std::fs::create_dir_all(&dir).context("could not create the Latch data directory")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -84,8 +86,9 @@ pub fn adopt(old: &Path, new: &Path) -> Result<bool> {
     // half-filled folder that the next start mistakes for the real one.
     let stage = new.with_extension(format!("adopting-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
-    let copied = copy_tree(old, &stage)
-        .and_then(|()| std::fs::rename(&stage, new).with_context(|| new.display().to_string()));
+    let copied = copy_tree(old, &stage).and_then(|()| {
+        std::fs::rename(&stage, new).context("could not finish migrating the Latch data directory")
+    });
     if copied.is_err() {
         let _ = std::fs::remove_dir_all(&stage);
     }
@@ -111,7 +114,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         {
             continue;
         } else if let Err(e) = std::fs::copy(&src, &dst) {
-            tracing::warn!("skipped {}: {e}", src.display());
+            tracing::warn!("skipped an unreadable file during Latch migration: {e}");
         }
     }
     Ok(())
@@ -132,7 +135,7 @@ pub fn load<T: DeserializeOwned + Serialize + Default>(name: &str) -> T {
 }
 
 /// Read `name` exactly as it is: the default only when there is no file,
-/// an error for anything else, and the file left as it was. For a reader
+/// an error for an empty or invalid file, and the file left as it was. For a reader
 /// that already holds good settings and should keep them rather than take
 /// defaults over a file someone is still editing.
 pub fn try_load<T: DeserializeOwned + Default>(name: &str) -> Result<T> {
@@ -141,9 +144,25 @@ pub fn try_load<T: DeserializeOwned + Default>(name: &str) -> Result<T> {
     let Some(bytes) = read_bytes(&path)? else {
         return Ok(T::default());
     };
-    let text =
-        String::from_utf8(bytes).with_context(|| format!("{} is not text", path.display()))?;
-    toml::from_str(&text).with_context(|| path.display().to_string())
+    let text = std::str::from_utf8(&bytes).context("settings must be UTF-8 text")?;
+    anyhow::ensure!(!text.trim().is_empty(), "settings file is empty");
+    toml::from_str(text).map_err(|error| settings_error(text, error))
+}
+
+// A TOML error carries the source text and may quote arbitrary keys and values.
+// Discard it entirely, including its source chain, before reporting the location.
+fn settings_error(text: &str, error: toml::de::Error) -> anyhow::Error {
+    let Some(prefix) = error.span().and_then(|span| text.get(..span.start)) else {
+        return anyhow::anyhow!("check the settings syntax and value types");
+    };
+    let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+    let column = 1 + prefix
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count();
+    anyhow::anyhow!("check the settings syntax and value types at line {line}, column {column}")
 }
 
 /// The file's bytes; `None` when there is no file. Any other failure (no
@@ -153,7 +172,7 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
+        Err(e) => Err(e).context("could not read the settings file"),
     }
 }
 
@@ -163,7 +182,7 @@ fn read_unlocked<T: DeserializeOwned + Serialize + Default>(name: &str) -> Resul
         return Ok(T::default());
     };
     let Ok(text) = String::from_utf8(bytes) else {
-        tracing::warn!("{} is not text; using defaults", path.display());
+        tracing::warn!("settings must be UTF-8 text. Using defaults");
         set_aside(&path, true);
         return Ok(T::default());
     };
@@ -171,22 +190,21 @@ fn read_unlocked<T: DeserializeOwned + Serialize + Default>(name: &str) -> Resul
         Ok((value, dropped)) if dropped.is_empty() => return Ok(value),
         Ok(salvaged) => salvaged,
         Err(e) => {
-            tracing::warn!("{} is unreadable ({e:#}); using defaults", path.display());
+            tracing::warn!("{e:#}. Using defaults");
             set_aside(&path, true);
             return Ok(T::default());
         }
     };
     // Well-formed, but some value does not fit (one a newer build wrote, or
     // a typo). Keep everything else, and the original beside it.
+    // Keys can include machine names or other user-supplied identifiers.
     tracing::warn!(
-        "{}: could not read {}; using the default for {}",
-        path.display(),
-        dropped.join(", "),
-        if dropped.len() == 1 { "it" } else { "them" }
+        count = dropped.len(),
+        "using defaults for unreadable settings"
     );
     set_aside(&path, false);
     if let Err(e) = save_unlocked(name, &value) {
-        tracing::warn!("could not rewrite {}: {e:#}", path.display());
+        tracing::warn!("could not rewrite recovered settings: {e:#}");
     }
     Ok(value)
 }
@@ -199,8 +217,10 @@ pub fn parse_lenient<T: DeserializeOwned + Serialize + Default>(
 ) -> Result<(T, Vec<String>)> {
     match toml::from_str(text) {
         Ok(value) => Ok((value, Vec::new())),
-        Err(e) => {
-            let disk = text.parse::<toml::Table>().map_err(|_| e)?;
+        Err(_) => {
+            let disk = text
+                .parse::<toml::Table>()
+                .map_err(|e| settings_error(text, e))?;
             Ok(salvage(&disk))
         }
     }
@@ -221,7 +241,9 @@ fn set_aside(path: &Path, moved: bool) {
         std::fs::copy(path, &backup).map(|_| ())
     };
     match kept {
-        Ok(()) => tracing::warn!("damaged config preserved at {}", backup.display()),
+        Ok(()) => tracing::warn!(
+            "original settings preserved beside the settings file with a .bad- suffix"
+        ),
         Err(e) => tracing::warn!("could not preserve damaged config: {e}"),
     }
 }
@@ -347,11 +369,11 @@ pub fn lock_config(name: &str) -> Result<ConfigLock> {
             .truncate(false)
             .mode(0o600)
             .open(&lock_path)
-            .with_context(|| format!("open lock file {}", lock_path.display()))?;
+            .context("could not open the settings lock file")?;
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
             return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("flock lock file {}", lock_path.display()));
+                .context("could not lock the settings file");
         }
         Ok(ConfigLock { file })
     }
@@ -364,7 +386,7 @@ pub fn lock_config(name: &str) -> Result<ConfigLock> {
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .with_context(|| format!("open lock file {}", lock_path.display()))?;
+            .context("could not open the settings lock file")?;
         let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
         let mut overlapped =
             std::mem::MaybeUninit::<windows_sys::Win32::System::IO::OVERLAPPED>::zeroed();
@@ -380,7 +402,7 @@ pub fn lock_config(name: &str) -> Result<ConfigLock> {
         };
         if ret == 0 {
             return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("LockFileEx {}", lock_path.display()));
+                .context("could not lock the settings file");
         }
         Ok(ConfigLock { file })
     }
@@ -401,9 +423,9 @@ pub fn update<T: Serialize + DeserializeOwned + Default + PartialEq>(
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _file_guard = lock_config(name)?;
     let mut value: T = read_unlocked(name)?;
-    let before = toml::to_string(&value)?;
+    let before = toml::to_string(&value).map_err(encode_error)?;
     edit(&mut value);
-    if toml::to_string(&value)? != before {
+    if toml::to_string(&value).map_err(encode_error)? != before {
         save_unlocked(name, &value)?;
     }
     Ok(())
@@ -415,9 +437,13 @@ pub fn save<T: Serialize>(name: &str, value: &T) -> Result<()> {
     save_unlocked(name, value)
 }
 
+fn encode_error(_: toml::ser::Error) -> anyhow::Error {
+    anyhow::anyhow!("could not encode settings as TOML")
+}
+
 fn save_unlocked<T: Serialize>(name: &str, value: &T) -> Result<()> {
     let path = data_dir()?.join(name);
-    let text = toml::to_string_pretty(value)?;
+    let text = toml::to_string_pretty(value).map_err(encode_error)?;
     let tmp = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
@@ -435,7 +461,7 @@ fn save_unlocked<T: Serialize>(name: &str, value: &T) -> Result<()> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, &path).with_context(|| path.display().to_string())
+        std::fs::rename(&tmp, &path).context("could not replace the settings file")
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -571,6 +597,34 @@ mod tests {
         for p in kept {
             std::fs::remove_file(p).unwrap();
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_errors_report_locations_without_source_text_or_paths() {
+        let name = format!("private-name-{}.toml", std::process::id());
+        let path = data_dir().unwrap().join(&name);
+        let syntax = "# settings\nn = [private-value";
+        let error = parse_lenient::<Cfg>(syntax).unwrap_err();
+        assert!(error.to_string().contains("line 2, column"));
+        assert!(!format!("{error:?}").contains("private-value"));
+        for text in [syntax, "# settings\nn = 'private-value'"] {
+            std::fs::write(&path, text).unwrap();
+            let error = try_load::<Cfg>(&name).unwrap_err();
+            assert!(error.to_string().contains("line 2, column"));
+            for report in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(!report.contains("private-"));
+                assert!(!report.contains(path.to_str().unwrap()));
+            }
+        }
+        // Even a #[serde(default)] type must not reset during an in-place edit.
+        std::fs::write(&path, " \n").unwrap();
+        assert!(try_load::<Settings>(&name)
+            .unwrap_err()
+            .to_string()
+            .contains("empty"));
+        std::fs::write(&path, "prompt = true").unwrap();
+        assert!(try_load::<Settings>(&name).unwrap().prompt);
         std::fs::remove_file(path).unwrap();
     }
 

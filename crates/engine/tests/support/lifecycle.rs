@@ -600,6 +600,76 @@ fn an_explicit_viewer_end_keeps_normal_completion() {
 }
 
 #[test]
+fn an_impossible_report_cannot_stop_the_host_and_a_viewer_reason_stays_on_one_line() {
+    let server = Server::bind(0, test_options::options()).unwrap();
+    let session = session("127.0.0.1:9".parse().unwrap());
+    let (host, mut peer) = sockets();
+    let accept: Accept = serde_json::from_value(serde_json::json!({
+        "session": 7, "token": "00000000000000000000000000000000",
+        "codec": "h264-baseline", "width": 64, "height": 64, "fps": 30,
+        "bitrate_kbps": 2000, "encoder": "test", "audio": null
+    }))
+    .unwrap();
+    let worker =
+        std::thread::spawn(move || server.control(&session, host, accept, None, || (None, None)));
+    // Finite as an f32, but far past the longest Duration.
+    control::write_message(
+        &mut peer,
+        &Message::Report(control::Report {
+            rtt_ms: 3e38,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    loop {
+        if matches!(
+            control::read_message(&mut peer).expect("the host answers the report"),
+            Message::Report(_)
+        ) {
+            break;
+        }
+    }
+    control::write_message(
+        &mut peer,
+        &Message::End(End {
+            code: end::ENDED,
+            message: format!("done\n2026-01-01 ERROR forged{}", "x".repeat(1000)),
+        }),
+    )
+    .unwrap();
+    while !matches!(control::read_message(&mut peer).unwrap(), Message::End(_)) {}
+    let _ = peer.shutdown(Shutdown::Both);
+    let reason = worker.join().unwrap();
+    assert!(
+        reason.starts_with("done 2026-01-01 ERROR forged"),
+        "{reason}"
+    );
+    assert_eq!(reason.chars().count(), 200);
+}
+
+#[test]
+fn a_viewer_name_cannot_forge_log_lines() {
+    let ip = IpAddr::from([192, 0, 2, 1]);
+    assert_eq!(display_name(" Ada's Mac ", ip), "Ada's Mac");
+    assert_eq!(display_name("Ada\r\nERROR\u{1b}[2J", ip), "Ada  ERROR [2J");
+    for blank in ["", "  ", "\n\0"] {
+        assert_eq!(display_name(blank, ip), "192.0.2.1");
+    }
+}
+
+#[test]
+fn failed_input_is_logged_by_kind_without_what_was_typed() {
+    let typed = input::Event::Text("private-marker".into());
+    assert_eq!(typed.kind(), "text");
+    let key = |vk| input::Event::Key {
+        vk,
+        down: true,
+        modifiers: 0,
+    };
+    assert_eq!(key(65).kind(), key(66).kind());
+}
+
+#[test]
 fn ending_revokes_and_releases_input_immediately() {
     struct Sink(Arc<AtomicUsize>);
     impl InputSink for Sink {
@@ -999,6 +1069,13 @@ fn idle_requests_are_prompt_and_each_encoded_frame_updates_mapping_and_is_sent()
         if let Datagram::Video { shard, .. } = wire::parse(&buf[..n]).unwrap() {
             seen[shard.frame as usize] = true;
         }
+    }
+    // One packet can arrive while the rest of its frame is still being sent,
+    // and a frame cut short by stopping does not count as sent.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.frames.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "the keyframe was not sent whole");
+        std::thread::sleep(Duration::from_millis(1));
     }
     session.stop.store(true, Ordering::Release);
     worker.join().unwrap();

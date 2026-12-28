@@ -1064,10 +1064,9 @@ impl Server {
                     }
                 }
                 Ok(Message::End(e)) => {
-                    let message = if e.message.is_empty() {
-                        "the viewer disconnected".to_string()
-                    } else {
-                        e.message
+                    let message = match one_line(&e.message, 200) {
+                        message if message.is_empty() => "the viewer disconnected".to_string(),
+                        message => message,
                     };
                     session.end(end::ENDED, &message);
                     break message;
@@ -1847,7 +1846,7 @@ fn dispatch_datagram(
                         return Ok(());
                     };
                     if let Err(e) = sink.apply(&event, display) {
-                        tracing::warn!("input {event:?}: {e:#}");
+                        tracing::warn!("{} input failed: {e:#}", event.kind());
                         return Err(e);
                     }
                     Ok(())
@@ -2794,12 +2793,23 @@ fn names(codecs: &[Codec]) -> String {
 }
 
 fn display_name(name: &str, ip: IpAddr) -> String {
-    let name = name.trim();
+    let name = one_line(name, 64);
     if name.is_empty() {
         ip.to_string()
     } else {
-        name.chars().take(64).collect()
+        name
     }
+}
+
+/// A peer's text as it may enter the log: one line of at most `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    text.trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn human_duration(d: Duration) -> String {
